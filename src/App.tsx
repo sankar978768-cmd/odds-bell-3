@@ -55,6 +55,14 @@ import {
 } from './utils/apiClient';
 import { audioAlarm } from './utils/audioAlarm';
 import {
+  ensureAndroidNotificationChannel,
+  getNotificationPermissionStatus,
+  isNativeApp,
+  requestNotificationPermission,
+  sendSystemNotification,
+  type NotificationPermissionState,
+} from './utils/notifications';
+import {
   calculateBetOutcome,
   computeScheduleTimestamps,
   formatCountdown,
@@ -148,6 +156,7 @@ export default function App() {
   const [drillingIds, setDrillingIds] = useState<Set<string>>(() => new Set());
   const [drillStepPrice, setDrillStepPrice] = useState<Record<string, number>>({});
   const [isSoundPlaying, setIsSoundPlaying] = useState(false);
+  const [nativeNotifPerm, setNativeNotifPerm] = useState<NotificationPermissionState>('granted');
   const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
   const [, setTickNow] = useState(0);
 
@@ -200,17 +209,12 @@ export default function App() {
           setIsSoundPlaying(true);
         }
 
-        if (
-          typeof window !== 'undefined' &&
-          'Notification' in window &&
-          Notification.permission === 'granted'
-        ) {
-          for (const hit of newlyTriggered) {
-            const hitPrice = hit.triggeredPrice ?? hit.targetOdds;
-            new Notification(`${hit.team} hit ${hitPrice.toFixed(2)}!`, {
-              body: `${hit.matchLabel ? `${hit.matchLabel} · ` : ''}Target ${hit.targetOdds.toFixed(2)} (${hit.side.toUpperCase()}) reached.`,
-            });
-          }
+        for (const hit of newlyTriggered) {
+          const hitPrice = hit.triggeredPrice ?? hit.targetOdds;
+          void sendSystemNotification({
+            title: `${hit.team} hit ${hitPrice.toFixed(2)}!`,
+            body: `${hit.matchLabel ? `${hit.matchLabel} · ` : ''}Target ${hit.targetOdds.toFixed(2)} (${hit.side.toUpperCase()}) reached.`,
+          });
         }
       }
 
@@ -248,6 +252,20 @@ export default function App() {
     let active = true;
     const init = async () => {
       try {
+        if (isNativeApp()) {
+          await ensureAndroidNotificationChannel();
+          const currentPerm = await getNotificationPermissionStatus();
+          if (currentPerm === 'default') {
+            const requested = await requestNotificationPermission();
+            if (active) setNativeNotifPerm(requested);
+            if (requested === 'granted') {
+              updatePreferences({ browserNotificationsEnabled: true });
+            }
+          } else if (active) {
+            setNativeNotifPerm(currentPerm);
+          }
+        }
+
         const saved = loadSavedAlarms();
         if (saved.length > 0) {
           await apiSyncAlarms(saved);
@@ -918,6 +936,41 @@ export default function App() {
             }}
             sendingPushId={sendingPushId}
           />
+
+          {/* Android Native Notification Permission Notice */}
+          {isNativeApp() && nativeNotifPerm !== 'granted' && activeTab === 'watchlist' && (
+            <div className="mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-sky-500/35 bg-sky-500/10 px-5 py-3.5 text-sm">
+              <div className="text-sky-100">
+                <span className="font-semibold text-sky-300">App notifications are off:</span>{' '}
+                {nativeNotifPerm === 'denied'
+                  ? 'Enable notifications in Android Settings → Apps → Odds Bell → Notifications so target odds alarms can alert you.'
+                  : 'Allow Android notifications so Odds Bell can alert you with sound and banner popups when target odds hit.'}
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  const next = await requestNotificationPermission();
+                  setNativeNotifPerm(next);
+                  if (next === 'granted') {
+                    updatePreferences({ browserNotificationsEnabled: true });
+                    showToast('Android notifications enabled');
+                    void sendSystemNotification({
+                      title: 'Odds Bell Notifications Enabled',
+                      body: 'You will receive high-priority alerts when target odds are reached.',
+                    });
+                  } else {
+                    showToast(
+                      'Open Android Settings → Apps → Odds Bell → Notifications to turn them on.',
+                      'err'
+                    );
+                  }
+                }}
+                className="rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 transition-colors whitespace-nowrap shrink-0"
+              >
+                Enable Notifications
+              </button>
+            </div>
+          )}
 
           {/* API Key Notice when live key not yet configured */}
           {status && !status.oddsApiConfigured && activeTab === 'watchlist' && (

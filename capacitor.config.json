@@ -1,8 +1,13 @@
 {
   "appId": "com.oddsbell.app",
-  "appName": "OddsBell",
+  "appName": "Odds Bell",
   "webDir": "dist",
   "android": {
     "backgroundColor": "#0B0F17"
+  },
+  "plugins": {
+    "LocalNotifications": {
+      "iconColor": "#10B981"
+    }
   }
 }

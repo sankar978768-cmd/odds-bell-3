@@ -65,7 +65,7 @@ jobs:
         run: npm run build
 
       - name: Install Capacitor Android tooling
-        run: npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+        run: npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/local-notifications@7
 
       - name: Generate and sync Android project
         run: |
@@ -75,6 +75,27 @@ jobs:
           if [ ! -d "android" ]; then
             npx cap add android
           fi
+          node -e '
+            const fs = require("fs");
+            const manifestPath = "android/app/src/main/AndroidManifest.xml";
+            if (fs.existsSync(manifestPath)) {
+              let xml = fs.readFileSync(manifestPath, "utf8");
+              const perms = [
+                "android.permission.POST_NOTIFICATIONS",
+                "android.permission.VIBRATE",
+                "android.permission.WAKE_LOCK"
+              ];
+              for (const perm of perms) {
+                if (!xml.includes(perm)) {
+                  xml = xml.replace(
+                    "<application",
+                    `    <uses-permission android:name="${perm}" />\n\n    <application`
+                  );
+                }
+              }
+              fs.writeFileSync(manifestPath, xml, "utf8");
+            }
+          '
           npx cap sync android
           if [ -f "android/app/src/main/res/values/strings.xml" ]; then
             sed -i 's|<string name="app_name">.*</string>|<string name="app_name">Odds Bell</string>|g' android/app/src/main/res/values/strings.xml

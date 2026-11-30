@@ -1,9 +1,16 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Bell, Check, Copy, Download, Play, Send, Smartphone, Volume2 } from 'lucide-react';
 import type { OddsAlarm, SoundPreset, UserPreferences } from '../types';
 import { apiTestNtfy } from '../utils/apiClient';
 import { audioAlarm } from '../utils/audioAlarm';
 import { buildCliCommand } from '../utils/format';
+import {
+  getNotificationPermissionStatus,
+  isNativeApp,
+  requestNotificationPermission,
+  sendSystemNotification,
+  type NotificationPermissionState,
+} from '../utils/notifications';
 
 interface PhoneAudioViewProps {
   preferences: UserPreferences;
@@ -37,9 +44,19 @@ export const PhoneAudioView: React.FC<PhoneAudioViewProps> = ({
   const [testingPush, setTestingPush] = useState(false);
   const [pushFeedback, setPushFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
-  const [notifPermission, setNotifPermission] = useState<string>(() =>
-    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
-  );
+  const [notifPermission, setNotifPermission] = useState<NotificationPermissionState>('default');
+  const [notifFeedback, setNotifFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const nativeApp = isNativeApp();
+
+  useEffect(() => {
+    let active = true;
+    void getNotificationPermissionStatus().then((perm) => {
+      if (active) setNotifPermission(perm);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleTestPhonePush = async () => {
     const topic = preferences.ntfyTopic.trim();
@@ -70,15 +87,41 @@ export const PhoneAudioView: React.FC<PhoneAudioViewProps> = ({
   };
 
   const handleRequestBrowserNotif = async () => {
-    if (typeof window === 'undefined' || !('Notification' in window)) return;
-    const perm = await Notification.requestPermission();
+    setNotifFeedback(null);
+    const perm = await requestNotificationPermission();
     setNotifPermission(perm);
     if (perm === 'granted') {
       onUpdatePreferences({ browserNotificationsEnabled: true });
-      new Notification('OddsBell Alerts Enabled', {
-        body: 'You will get instant desktop alerts the second your team hits target odds.',
+      await sendSystemNotification({
+        title: 'Odds Bell Alerts Enabled',
+        body: 'You will get instant alerts the second your team hits target odds.',
+      });
+      setNotifFeedback({
+        ok: true,
+        text: nativeApp
+          ? 'Android system notifications enabled. Check your notification shade.'
+          : 'Desktop notifications enabled.',
+      });
+    } else if (perm === 'denied') {
+      setNotifFeedback({
+        ok: false,
+        text: nativeApp
+          ? 'Permission denied. Open Android Settings → Apps → Odds Bell → Notifications to enable them.'
+          : 'Notifications are blocked in your browser site settings.',
       });
     }
+  };
+
+  const handleTestSystemNotif = async () => {
+    const sent = await sendSystemNotification({
+      title: 'Odds Bell Test Alert',
+      body: 'System notifications are active with sound and banner alerts.',
+    });
+    setNotifFeedback(
+      sent
+        ? { ok: true, text: 'Test notification sent.' }
+        : { ok: false, text: 'Enable notification permission first.' }
+    );
   };
 
   const cliCommand = buildCliCommand(primaryAlarm, preferences.ntfyTopic);
@@ -222,20 +265,51 @@ export const PhoneAudioView: React.FC<PhoneAudioViewProps> = ({
                 <span className="text-sm text-slate-200">Play continuous siren when triggered</span>
               </label>
 
-              <button
-                type="button"
-                onClick={() => void handleRequestBrowserNotif()}
-                disabled={notifPermission === 'unsupported'}
-                className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-[#0B0F17] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap"
-              >
-                <Bell className="h-3.5 w-3.5" />
-                {notifPermission === 'granted'
-                  ? 'Desktop Alerts Active'
-                  : notifPermission === 'denied'
-                    ? 'Notifications Blocked in Browser'
-                    : 'Enable Desktop Notifications'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleRequestBrowserNotif()}
+                  disabled={notifPermission === 'unsupported'}
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-[#0B0F17] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap"
+                >
+                  <Bell className="h-3.5 w-3.5" />
+                  {notifPermission === 'granted'
+                    ? nativeApp
+                      ? 'Android Alerts Active'
+                      : 'Desktop Alerts Active'
+                    : notifPermission === 'denied'
+                      ? nativeApp
+                        ? 'Blocked in Android Settings'
+                        : 'Notifications Blocked in Browser'
+                      : nativeApp
+                        ? 'Enable Android Notifications'
+                        : 'Enable Desktop Notifications'}
+                </button>
+
+                {notifPermission === 'granted' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleTestSystemNotif()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 transition-colors whitespace-nowrap"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    Test Alert
+                  </button>
+                )}
+              </div>
             </div>
+
+            {notifFeedback && (
+              <div
+                className={`rounded-lg border px-4 py-2.5 text-xs ${
+                  notifFeedback.ok
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                    : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                }`}
+              >
+                {notifFeedback.text}
+              </div>
+            )}
           </div>
         </section>
       </div>
