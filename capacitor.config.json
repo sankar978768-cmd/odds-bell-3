@@ -1,0 +1,8 @@
+{
+  "appId": "com.oddsbell.app",
+  "appName": "OddsBell",
+  "webDir": "dist",
+  "android": {
+    "backgroundColor": "#0B0F17"
+  }
+}

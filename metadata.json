@@ -1,0 +1,8 @@
+{
+  "name": "Remix OddsBell",
+  "description": "Real-time sports odds alarm terminal that alerts you via loud browser siren and instant phone push notifications when your favorite team hits your target odds.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
