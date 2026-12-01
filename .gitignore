@@ -8,3 +8,4 @@ coverage/
 !.env.example
 android/
 apk-output/
+.oddsbell-runtime.json

@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import type {
@@ -35,9 +36,52 @@ function normalizeOddsApiKeyInput(raw: string): string {
   return cleaned;
 }
 
-// Runtime manual overrides held strictly in server memory (never written to disk or echoed back)
+// Runtime manual overrides persisted locally until explicitly cleared by the user
+const RUNTIME_CONFIG_PATH = path.resolve(__dirname, '.oddsbell-runtime.json');
 let runtimeOddsApiKey: string | null = null;
 let runtimeNtfyTopic: string | null = null;
+
+function loadPersistedRuntimeConfig(): void {
+  try {
+    if (!fs.existsSync(RUNTIME_CONFIG_PATH)) return;
+    const raw = fs.readFileSync(RUNTIME_CONFIG_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as { oddsApiKey?: unknown; ntfyTopic?: unknown };
+    if (typeof parsed.oddsApiKey === 'string') {
+      const cleaned = normalizeOddsApiKeyInput(parsed.oddsApiKey);
+      if (ODDS_KEY_REGEX.test(cleaned)) {
+        runtimeOddsApiKey = cleaned;
+      }
+    }
+    if (typeof parsed.ntfyTopic === 'string') {
+      const cleanedTopic = parsed.ntfyTopic.trim();
+      if (!cleanedTopic || NTFY_TOPIC_REGEX.test(cleanedTopic)) {
+        runtimeNtfyTopic = cleanedTopic;
+      }
+    }
+  } catch {
+    // Ignore unreadable runtime config file
+  }
+}
+
+function savePersistedRuntimeConfig(): void {
+  try {
+    if (runtimeOddsApiKey === null && runtimeNtfyTopic === null) {
+      if (fs.existsSync(RUNTIME_CONFIG_PATH)) {
+        fs.unlinkSync(RUNTIME_CONFIG_PATH);
+      }
+      return;
+    }
+    fs.writeFileSync(
+      RUNTIME_CONFIG_PATH,
+      JSON.stringify({ oddsApiKey: runtimeOddsApiKey, ntfyTopic: runtimeNtfyTopic }),
+      { encoding: 'utf8', mode: 0o600 }
+    );
+  } catch {
+    // Read-only filesystem fallback: stays active in server memory
+  }
+}
+
+loadPersistedRuntimeConfig();
 
 function getEnvOddsApiKey(): string | null {
   const raw = (process.env.ODDS_API_KEY || '').trim();
@@ -868,6 +912,8 @@ async function startServer() {
         runtimeNtfyTopic = trimmedTopic;
       }
     }
+
+    savePersistedRuntimeConfig();
 
     res.json({
       ok: true,

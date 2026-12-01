@@ -24,6 +24,7 @@ import {
   apiTestConfiguredServer,
   apiTestNtfy,
   getBackendMode,
+  hasSavedManualOddsKey,
 } from '../utils/apiClient';
 
 interface EnvSecretsViewProps {
@@ -79,8 +80,8 @@ export const EnvSecretsView: React.FC<EnvSecretsViewProps> = ({
       await onRefreshStatus();
       const targetNote =
         data.mode === 'standalone'
-          ? 'active in Standalone Direct Mode'
-          : 'saved in server memory';
+          ? 'saved permanently on this device (Standalone Direct Mode)'
+          : 'saved permanently until manually cleared';
       setKeyFeedback({
         ok: true,
         text: `ODDS_API_KEY ${targetNote} (${data.oddsApiKeyHint || 'active'}). Click Test Live Feed to verify.`,
@@ -280,8 +281,8 @@ export const EnvSecretsView: React.FC<EnvSecretsViewProps> = ({
               <p className="mt-1 text-sm text-slate-400">
                 Enter your free key from{' '}
                 <span className="font-mono text-slate-200">the-odds-api.com</span> to poll live
-                Betfair Exchange and bookmaker odds. Held strictly in server memory — never saved in
-                browser storage.
+                Betfair Exchange and bookmaker odds. Saved permanently on your device until you
+                manually clear it.
               </p>
             </div>
             <KeyRound className="h-5 w-5 text-emerald-400 shrink-0 mt-0.5" />
@@ -346,7 +347,7 @@ export const EnvSecretsView: React.FC<EnvSecretsViewProps> = ({
                 {testingKey ? 'Testing Feed...' : 'Test Live Feed'}
               </button>
 
-              {status?.oddsApiKeySource === 'manual' && (
+              {(status?.oddsApiKeySource === 'manual' || hasSavedManualOddsKey()) && (
                 <button
                   type="button"
                   onClick={() => void handleClearOddsKey()}
@@ -596,9 +597,9 @@ export const EnvSecretsView: React.FC<EnvSecretsViewProps> = ({
           </dl>
 
           <p className="mt-4 pt-4 border-t border-slate-800 text-xs text-slate-400 leading-relaxed">
-            API keys entered here stay strictly in your running server&apos;s memory and are never
-            written to browser storage or echoed back in full. Re-enter after a server restart or
-            configure persistent secrets in your host environment.
+            Your API key stays saved across app exits and restarts and will never expire
+            automatically. Use <span className="text-slate-200 font-medium">Clear Manual Key</span>{' '}
+            whenever you want to remove or replace it.
           </p>
         </section>
       </div>

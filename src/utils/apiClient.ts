@@ -30,10 +30,60 @@ function normalizeOddsApiKeyInput(raw: string): string {
 
 const STANDALONE_ALARMS_KEY = 'oddsbell_alarms_v1';
 const STANDALONE_HISTORY_KEY = 'oddsbell_history_v1';
+const SAVED_ODDS_API_KEY_STORAGE = 'oddsbell_odds_api_key_v1';
+const SAVED_NTFY_TOPIC_STORAGE = 'oddsbell_ntfy_topic_v1';
 
-// Held strictly in JS runtime memory when operating in standalone/APK mode (never persisted to storage)
-let standaloneOddsApiKey: string | null = null;
-let standaloneNtfyTopic = '';
+function loadSavedOddsApiKey(): string | null {
+  try {
+    const raw = localStorage.getItem(SAVED_ODDS_API_KEY_STORAGE);
+    if (!raw) return null;
+    const cleaned = normalizeOddsApiKeyInput(raw);
+    return ODDS_KEY_REGEX.test(cleaned) ? cleaned : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistSavedOddsApiKey(key: string | null): void {
+  try {
+    if (key) {
+      localStorage.setItem(SAVED_ODDS_API_KEY_STORAGE, key);
+    } else {
+      localStorage.removeItem(SAVED_ODDS_API_KEY_STORAGE);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function loadSavedNtfyTopic(): string {
+  try {
+    const raw = (localStorage.getItem(SAVED_NTFY_TOPIC_STORAGE) || '').trim();
+    return NTFY_TOPIC_REGEX.test(raw) ? raw : '';
+  } catch {
+    return '';
+  }
+}
+
+function persistSavedNtfyTopic(topic: string | null): void {
+  try {
+    if (topic) {
+      localStorage.setItem(SAVED_NTFY_TOPIC_STORAGE, topic);
+    } else {
+      localStorage.removeItem(SAVED_NTFY_TOPIC_STORAGE);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function hasSavedManualOddsKey(): boolean {
+  return Boolean(loadSavedOddsApiKey());
+}
+
+// Persisted locally so the API key never expires after exiting the app; only removed when user clears it manually
+let standaloneOddsApiKey: string | null = loadSavedOddsApiKey();
+let standaloneNtfyTopic = loadSavedNtfyTopic();
 let standaloneCreditsRemaining: number | null = null;
 let standaloneCreditsUsed: number | null = null;
 let lastDetectedMode: 'server' | 'standalone' = 'server';
@@ -727,9 +777,39 @@ function getStandaloneStatus(): ServerStatus {
 
 export async function apiGetStatus(): Promise<ServerStatus> {
   const res = await safeBackendFetch<ServerStatus>('/api/status');
-  if (res.kind === 'ok') return res.data;
+  if (res.kind === 'ok') {
+    const savedKey = loadSavedOddsApiKey();
+    const savedTopic = loadSavedNtfyTopic();
+    const needsKeyRestore = Boolean(savedKey && !res.data.oddsApiConfigured);
+    const needsTopicRestore = Boolean(savedTopic && !res.data.defaultNtfyTopic);
+
+    if (needsKeyRestore || needsTopicRestore) {
+      const restorePayload: { oddsApiKey?: string; ntfyTopic?: string } = {};
+      if (needsKeyRestore && savedKey) restorePayload.oddsApiKey = savedKey;
+      if (needsTopicRestore && savedTopic) restorePayload.ntfyTopic = savedTopic;
+
+      const restored = await safeBackendFetch<ServerStatus>('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(restorePayload),
+      });
+      if (restored.kind === 'ok') {
+        return {
+          ...res.data,
+          ...restored.data,
+        };
+      }
+    }
+    return res.data;
+  }
   if (res.kind === 'not_json_backend' || res.kind === 'network_error') {
     lastDetectedMode = 'standalone';
+    if (!standaloneOddsApiKey) {
+      standaloneOddsApiKey = loadSavedOddsApiKey();
+    }
+    if (!standaloneNtfyTopic) {
+      standaloneNtfyTopic = loadSavedNtfyTopic();
+    }
     return getStandaloneStatus();
   }
   throw new Error(res.error);
@@ -769,6 +849,23 @@ export async function apiSaveConfig(payload: {
   });
 
   if (res.kind === 'ok') {
+    if (normalizedPayload.clearOddsApiKey) {
+      standaloneOddsApiKey = null;
+      persistSavedOddsApiKey(null);
+    } else if (typeof normalizedPayload.oddsApiKey === 'string' && normalizedPayload.oddsApiKey) {
+      standaloneOddsApiKey = normalizedPayload.oddsApiKey;
+      persistSavedOddsApiKey(normalizedPayload.oddsApiKey);
+    }
+
+    if (normalizedPayload.clearNtfyTopic) {
+      standaloneNtfyTopic = '';
+      persistSavedNtfyTopic(null);
+    } else if (typeof normalizedPayload.ntfyTopic === 'string') {
+      const trimmedTopic = normalizedPayload.ntfyTopic.trim();
+      standaloneNtfyTopic = trimmedTopic;
+      persistSavedNtfyTopic(trimmedTopic || null);
+    }
+
     return { ...res.data, mode: 'server' };
   }
   if (res.kind === 'http_error') {
@@ -780,6 +877,7 @@ export async function apiSaveConfig(payload: {
 
   if (normalizedPayload.clearOddsApiKey) {
     standaloneOddsApiKey = null;
+    persistSavedOddsApiKey(null);
     directOddsCache.clear();
     standaloneCreditsRemaining = null;
     standaloneCreditsUsed = null;
@@ -792,21 +890,25 @@ export async function apiSaveConfig(payload: {
       );
     }
     standaloneOddsApiKey = trimmed;
+    persistSavedOddsApiKey(trimmed);
     directOddsCache.clear();
     standaloneCreditsRemaining = null;
     standaloneCreditsUsed = null;
   }
 
-  if (payload.clearNtfyTopic) {
+  if (normalizedPayload.clearNtfyTopic) {
     standaloneNtfyTopic = '';
-  } else if (typeof payload.ntfyTopic === 'string') {
-    const trimmed = payload.ntfyTopic.trim();
+    persistSavedNtfyTopic(null);
+  } else if (typeof normalizedPayload.ntfyTopic === 'string') {
+    const trimmed = normalizedPayload.ntfyTopic.trim();
     if (!trimmed) {
       standaloneNtfyTopic = '';
+      persistSavedNtfyTopic(null);
     } else if (!NTFY_TOPIC_REGEX.test(trimmed)) {
       throw new Error('Invalid ntfy topic. Use 3–64 letters, numbers, dashes, or underscores.');
     } else {
       standaloneNtfyTopic = trimmed;
+      persistSavedNtfyTopic(trimmed);
     }
   }
 
