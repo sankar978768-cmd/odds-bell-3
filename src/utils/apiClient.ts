@@ -9,6 +9,12 @@ import type {
   TriggerDirection,
 } from '../types';
 import { apiUrl, getActiveApiBaseUrl } from './api';
+import {
+  hasNativeBackgroundPlugin,
+  pullNativeBackgroundState,
+  stopNativeAlarmSound,
+  syncNativeBackgroundState,
+} from './nativeBackground';
 
 const ODDS_API_BASE = 'https://api.the-odds-api.com/v4';
 const BETFAIR_EXCHANGES = 'betfair_ex_uk,betfair_ex_eu,betfair_ex_au';
@@ -170,6 +176,119 @@ async function safeBackendFetch<T>(path: string, init?: RequestInit): Promise<Fe
 
 // --- Standalone local store & direct API helpers (for Android APK / static mode) ---
 
+function getSavedSoundEnabled(): boolean {
+  try {
+    const raw = localStorage.getItem('oddsbell_prefs_v1');
+    if (!raw) return true;
+    const parsed = JSON.parse(raw) as { soundEnabled?: unknown };
+    return parsed.soundEnabled !== false;
+  } catch {
+    return true;
+  }
+}
+
+function getSavedPrefNtfyTopic(): string {
+  try {
+    const raw = localStorage.getItem('oddsbell_prefs_v1');
+    if (!raw) return '';
+    const parsed = JSON.parse(raw) as { ntfyTopic?: unknown };
+    return typeof parsed.ntfyTopic === 'string' ? validateTopic(parsed.ntfyTopic) : '';
+  } catch {
+    return '';
+  }
+}
+
+export async function syncBackgroundAlarmService(alarmsOverride?: OddsAlarm[]): Promise<void> {
+  if (!hasNativeBackgroundPlugin()) return;
+  const alarms = alarmsOverride ?? loadLocalAlarms();
+  const apiKey = standaloneOddsApiKey || loadSavedOddsApiKey() || '';
+  const ntfyTopic = standaloneNtfyTopic || loadSavedNtfyTopic() || getSavedPrefNtfyTopic();
+  await syncNativeBackgroundState({
+    apiKey,
+    ntfyTopic,
+    alarms,
+    soundEnabled: getSavedSoundEnabled(),
+  });
+}
+
+let lastAppliedBgUpdateTs = 0;
+
+export async function pullNativeBackgroundUpdates(): Promise<{
+  changed: boolean;
+  running: boolean;
+  ringing: boolean;
+}> {
+  if (!hasNativeBackgroundPlugin()) {
+    return { changed: false, running: false, ringing: false };
+  }
+
+  const bg = await pullNativeBackgroundState();
+  if (!bg) {
+    return { changed: false, running: false, ringing: false };
+  }
+
+  let changed = false;
+
+  if (bg.history.length > 0) {
+    const currentHistory = loadLocalHistory();
+    const seen = new Set(currentHistory.map((h) => h.id));
+    const additions = bg.history.filter((h) => h && h.id && !seen.has(h.id));
+    if (additions.length > 0) {
+      const merged = [...additions, ...currentHistory]
+        .sort((a, b) => b.ts - a.ts)
+        .slice(0, 200);
+      saveLocalHistory(merged);
+      changed = true;
+    }
+  }
+
+  if (bg.alarms && bg.alarms.length > 0 && bg.lastBgUpdateTs > lastAppliedBgUpdateTs) {
+    lastAppliedBgUpdateTs = bg.lastBgUpdateTs;
+    const localList = loadLocalAlarms();
+    if (localList.length === 0) {
+      saveLocalAlarmsRaw(bg.alarms);
+      changed = true;
+    } else {
+      const bgById = new Map(bg.alarms.map((a) => [a.id, a]));
+      const merged = localList.map((localAlarm) => {
+        const bgAlarm = bgById.get(localAlarm.id);
+        if (!bgAlarm) return localAlarm;
+        const bgFresh =
+          (bgAlarm.lastCheckedAt ?? 0) > (localAlarm.lastCheckedAt ?? 0) ||
+          (bgAlarm.triggeredAt ?? 0) > (localAlarm.triggeredAt ?? 0) ||
+          (localAlarm.status === 'scheduled' && bgAlarm.status !== 'scheduled') ||
+          (localAlarm.status === 'watching' &&
+            (bgAlarm.status === 'triggered' || bgAlarm.status === 'expired' || bgAlarm.status === 'error'));
+        if (!bgFresh) return localAlarm;
+        changed = true;
+        return {
+          ...localAlarm,
+          status: bgAlarm.status,
+          currentPrice: bgAlarm.currentPrice,
+          bestBookmaker: bgAlarm.bestBookmaker,
+          lastCheckedAt: bgAlarm.lastCheckedAt,
+          nextCheckAt: bgAlarm.nextCheckAt,
+          triggeredAt: bgAlarm.triggeredAt,
+          triggeredPrice: bgAlarm.triggeredPrice,
+          lastError: bgAlarm.lastError,
+          priceHistory: bgAlarm.priceHistory?.length ? bgAlarm.priceHistory : localAlarm.priceHistory,
+          resolvedSportKey: bgAlarm.resolvedSportKey ?? localAlarm.resolvedSportKey,
+          resolvedSportTitle: bgAlarm.resolvedSportTitle ?? localAlarm.resolvedSportTitle,
+          resolvedDirection: bgAlarm.resolvedDirection ?? localAlarm.resolvedDirection,
+          eventId: bgAlarm.eventId ?? localAlarm.eventId,
+          matchLabel: bgAlarm.matchLabel ?? localAlarm.matchLabel,
+          commenceTime: bgAlarm.commenceTime ?? localAlarm.commenceTime,
+        };
+      });
+      if (changed) {
+        saveLocalAlarmsRaw(merged);
+      }
+    }
+  }
+
+  return { changed, running: bg.running, ringing: bg.ringing };
+}
+
 function loadLocalAlarms(): OddsAlarm[] {
   try {
     const raw = localStorage.getItem(STANDALONE_ALARMS_KEY);
@@ -181,12 +300,17 @@ function loadLocalAlarms(): OddsAlarm[] {
   }
 }
 
-function saveLocalAlarms(list: OddsAlarm[]): void {
+function saveLocalAlarmsRaw(list: OddsAlarm[]): void {
   try {
     localStorage.setItem(STANDALONE_ALARMS_KEY, JSON.stringify(list));
   } catch {
     // Ignore storage quota
   }
+}
+
+function saveLocalAlarms(list: OddsAlarm[]): void {
+  saveLocalAlarmsRaw(list);
+  void syncBackgroundAlarmService(list);
 }
 
 function loadLocalHistory(): AlertLogEntry[] {
@@ -732,6 +856,19 @@ let standalonePollingBusy = false;
 
 export async function tickStandaloneScheduler(): Promise<boolean> {
   if (lastDetectedMode !== 'standalone') return false;
+
+  // When running inside the Android APK with the native foreground service, let native Java poll
+  // so alarms keep working identically whether the app is open or closed (without double API calls).
+  if (hasNativeBackgroundPlugin()) {
+    const pulled = await pullNativeBackgroundUpdates();
+    const list = loadLocalAlarms();
+    const hasActive = list.some((a) => a.status === 'watching' || a.status === 'scheduled');
+    if (hasActive && !pulled.running) {
+      await syncBackgroundAlarmService(list);
+    }
+    return pulled.changed;
+  }
+
   const list = loadLocalAlarms();
   let changed = advanceStandaloneSchedules(list);
   if (changed) saveLocalAlarms(list);
@@ -866,6 +1003,7 @@ export async function apiSaveConfig(payload: {
       persistSavedNtfyTopic(trimmedTopic || null);
     }
 
+    void syncBackgroundAlarmService();
     return { ...res.data, mode: 'server' };
   }
   if (res.kind === 'http_error') {
@@ -912,6 +1050,7 @@ export async function apiSaveConfig(payload: {
     }
   }
 
+  await syncBackgroundAlarmService();
   return { ...getStandaloneStatus(), mode: 'standalone' };
 }
 
@@ -954,12 +1093,26 @@ export async function apiGetEvents(
 
 export async function apiGetAlarms(): Promise<OddsAlarm[]> {
   const res = await safeBackendFetch<{ alarms: OddsAlarm[] }>('/api/alarms');
-  if (res.kind === 'ok') return res.data.alarms || [];
+  if (res.kind === 'ok') {
+    const list = res.data.alarms || [];
+    if (hasNativeBackgroundPlugin()) {
+      void syncBackgroundAlarmService(list);
+    }
+    return list;
+  }
   if (res.kind === 'http_error') throw new Error(res.error);
 
   lastDetectedMode = 'standalone';
+  const pulled = await pullNativeBackgroundUpdates();
   const list = loadLocalAlarms();
-  if (advanceStandaloneSchedules(list)) saveLocalAlarms(list);
+  if (!hasNativeBackgroundPlugin() && advanceStandaloneSchedules(list)) {
+    saveLocalAlarms(list);
+  } else if (hasNativeBackgroundPlugin()) {
+    const hasActive = list.some((a) => a.status === 'watching' || a.status === 'scheduled');
+    if (hasActive && !pulled.running) {
+      void syncBackgroundAlarmService(list);
+    }
+  }
   return list.sort((a, b) => b.createdAt - a.createdAt);
 }
 
@@ -1201,6 +1354,7 @@ export async function apiBulkStatus(status: 'watching' | 'paused'): Promise<void
 }
 
 export async function apiAcknowledgeAlarm(id: string): Promise<void> {
+  void stopNativeAlarmSound();
   const res = await safeBackendFetch(`/api/alarms/${id}/acknowledge`, { method: 'POST' });
   if (res.kind === 'ok') return;
   if (res.kind === 'http_error') throw new Error(res.error);

@@ -5,6 +5,12 @@ import { apiTestNtfy } from '../utils/apiClient';
 import { audioAlarm } from '../utils/audioAlarm';
 import { buildCliCommand } from '../utils/format';
 import {
+  getNativeBackgroundStatus,
+  openNativeAppSettings,
+  requestBatteryOptimizationExemption,
+  type NativeBackgroundStatus,
+} from '../utils/nativeBackground';
+import {
   getNotificationPermissionStatus,
   isNativeApp,
   requestNotificationPermission,
@@ -46,6 +52,13 @@ export const PhoneAudioView: React.FC<PhoneAudioViewProps> = ({
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [notifPermission, setNotifPermission] = useState<NotificationPermissionState>('default');
   const [notifFeedback, setNotifFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [bgStatus, setBgStatus] = useState<NativeBackgroundStatus>({
+    available: false,
+    running: false,
+    ringing: false,
+    activeCount: 0,
+    ignoringBatteryOptimizations: true,
+  });
   const nativeApp = isNativeApp();
 
   useEffect(() => {
@@ -53,10 +66,15 @@ export const PhoneAudioView: React.FC<PhoneAudioViewProps> = ({
     void getNotificationPermissionStatus().then((perm) => {
       if (active) setNotifPermission(perm);
     });
+    if (nativeApp) {
+      void getNativeBackgroundStatus().then((st) => {
+        if (active) setBgStatus(st);
+      });
+    }
     return () => {
       active = false;
     };
-  }, []);
+  }, [nativeApp]);
 
   const handleTestPhonePush = async () => {
     const topic = preferences.ntfyTopic.trim();
@@ -308,6 +326,70 @@ export const PhoneAudioView: React.FC<PhoneAudioViewProps> = ({
                 }`}
               >
                 {notifFeedback.text}
+              </div>
+            )}
+
+            {nativeApp && bgStatus.available && (
+              <div className="pt-4 mt-2 border-t border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-medium text-white">
+                      Background Alarm Service (Works When App Closed)
+                    </div>
+                    <div className="text-xs text-slate-400">
+                      {bgStatus.running
+                        ? `Active in background — monitoring ${bgStatus.activeCount} ${
+                            bgStatus.activeCount === 1 ? 'alarm' : 'alarms'
+                          }.`
+                        : 'Standby — starts automatically whenever you arm an alarm.'}
+                    </div>
+                  </div>
+                  <span
+                    className={`font-mono text-xs font-semibold ${
+                      bgStatus.ignoringBatteryOptimizations ? 'text-emerald-400' : 'text-amber-300'
+                    }`}
+                  >
+                    {bgStatus.ignoringBatteryOptimizations
+                      ? 'Battery: Unrestricted'
+                      : 'Battery: Restricted'}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {!bgStatus.ignoringBatteryOptimizations && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await requestBatteryOptimizationExemption();
+                        setBgStatus((prev) => ({
+                          ...prev,
+                          ignoringBatteryOptimizations: ok,
+                        }));
+                        window.setTimeout(() => {
+                          void getNativeBackgroundStatus().then(setBgStatus);
+                        }, 1500);
+                      }}
+                      className="rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 transition-colors whitespace-nowrap"
+                    >
+                      Allow Unrestricted Background
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => void openNativeAppSettings()}
+                    className="rounded-lg border border-slate-700 bg-[#0B0F17] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap"
+                  >
+                    Open Android App Settings
+                  </button>
+                </div>
+
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  On Xiaomi / Redmi / POCO (MIUI / HyperOS) or Samsung phones, also enable{' '}
+                  <span className="text-slate-200">Autostart</span> and set Battery Saver to{' '}
+                  <span className="text-slate-200">No restrictions</span> in Android App Settings so
+                  alarms keep ringing after closing the app.
+                </p>
               </div>
             )}
           </div>

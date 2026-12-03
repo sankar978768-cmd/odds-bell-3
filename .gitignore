@@ -9,3 +9,4 @@ coverage/
 android/
 apk-output/
 .oddsbell-runtime.json
+.oddsbell-state.json

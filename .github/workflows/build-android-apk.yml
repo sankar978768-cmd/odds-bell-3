@@ -70,11 +70,13 @@ jobs:
       - name: Generate and sync Android project
         run: |
           if [ ! -f "capacitor.config.json" ] && [ ! -f "capacitor.config.ts" ]; then
-            npx cap init "Odds Bell" "com.sk.oddsbell" --web-dir dist
+            npx cap init "Odds Bell" "com.oddsbell.app" --web-dir dist
           fi
           if [ ! -d "android" ]; then
             npx cap add android
           fi
+          mkdir -p android/app/src/main/java/com/oddsbell/app
+          cp android-native/*.java android/app/src/main/java/com/oddsbell/app/
           node -e '
             const fs = require("fs");
             const manifestPath = "android/app/src/main/AndroidManifest.xml";
@@ -83,7 +85,11 @@ jobs:
               const perms = [
                 "android.permission.POST_NOTIFICATIONS",
                 "android.permission.VIBRATE",
-                "android.permission.WAKE_LOCK"
+                "android.permission.WAKE_LOCK",
+                "android.permission.FOREGROUND_SERVICE",
+                "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+                "android.permission.RECEIVE_BOOT_COMPLETED",
+                "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
               ];
               for (const perm of perms) {
                 if (!xml.includes(perm)) {
@@ -92,6 +98,32 @@ jobs:
                     `    <uses-permission android:name="${perm}" />\n\n    <application`
                   );
                 }
+              }
+              if (!xml.includes("OddsAlarmService")) {
+                const serviceBlock = `
+        <service
+            android:name=".OddsAlarmService"
+            android:enabled="true"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Real-time sports odds monitoring alarm" />
+        </service>
+
+        <receiver
+            android:name=".OddsBootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
+    </application>`;
+                xml = xml.replace("</application>", serviceBlock);
               }
               fs.writeFileSync(manifestPath, xml, "utf8");
             }

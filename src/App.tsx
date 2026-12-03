@@ -51,9 +51,17 @@ import {
   apiResendNtfy,
   apiSyncAlarms,
   apiUpdateAlarm,
+  pullNativeBackgroundUpdates,
+  syncBackgroundAlarmService,
   tickStandaloneScheduler,
 } from './utils/apiClient';
 import { audioAlarm } from './utils/audioAlarm';
+import {
+  getNativeBackgroundStatus,
+  requestBatteryOptimizationExemption,
+  stopNativeAlarmSound,
+  type NativeBackgroundStatus,
+} from './utils/nativeBackground';
 import {
   ensureAndroidNotificationChannel,
   getNotificationPermissionStatus,
@@ -157,6 +165,13 @@ export default function App() {
   const [drillStepPrice, setDrillStepPrice] = useState<Record<string, number>>({});
   const [isSoundPlaying, setIsSoundPlaying] = useState(false);
   const [nativeNotifPerm, setNativeNotifPerm] = useState<NotificationPermissionState>('granted');
+  const [nativeBgStatus, setNativeBgStatus] = useState<NativeBackgroundStatus>({
+    available: false,
+    running: false,
+    ringing: false,
+    activeCount: 0,
+    ignoringBatteryOptimizations: true,
+  });
   const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
   const [, setTickNow] = useState(0);
 
@@ -177,6 +192,9 @@ export default function App() {
         localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next));
       } catch {
         // Storage quota ignored
+      }
+      if ('soundEnabled' in patch || 'ntfyTopic' in patch) {
+        void syncBackgroundAlarmService();
       }
       return next;
     });
@@ -218,12 +236,14 @@ export default function App() {
         }
       }
 
-      if (triggeredList.length === 0 && isSoundPlaying) {
+      if (triggeredList.length === 0 && (isSoundPlaying || nativeBgStatus.ringing)) {
         audioAlarm.stopLoop();
+        void stopNativeAlarmSound();
         setIsSoundPlaying(false);
+        setNativeBgStatus((prev) => ({ ...prev, ringing: false }));
       }
     },
-    [preferences.soundEnabled, preferences.soundPreset, isSoundPlaying]
+    [preferences.soundEnabled, preferences.soundPreset, isSoundPlaying, nativeBgStatus.ringing]
   );
 
   const fetchServerSnapshot = useCallback(async () => {
@@ -248,6 +268,12 @@ export default function App() {
     }
   }, [handleTriggeredSideEffects, persistAlarmsLocal, preferences.ntfyTopic, updatePreferences]);
 
+  const refreshNativeBgStatus = useCallback(async () => {
+    if (!isNativeApp()) return;
+    const bgStat = await getNativeBackgroundStatus();
+    setNativeBgStatus(bgStat);
+  }, []);
+
   useEffect(() => {
     let active = true;
     const init = async () => {
@@ -264,6 +290,10 @@ export default function App() {
           } else if (active) {
             setNativeNotifPerm(currentPerm);
           }
+
+          await pullNativeBackgroundUpdates();
+          const bgStat = await getNativeBackgroundStatus();
+          if (active) setNativeBgStatus(bgStat);
         }
 
         const saved = loadSavedAlarms();
@@ -272,6 +302,8 @@ export default function App() {
         }
         if (active) {
           await fetchServerSnapshot();
+          await syncBackgroundAlarmService();
+          await refreshNativeBgStatus();
         }
       } finally {
         if (active) setLoadingInitial(false);
@@ -287,9 +319,29 @@ export default function App() {
     const id = window.setInterval(async () => {
       await tickStandaloneScheduler();
       await fetchServerSnapshot();
+      await refreshNativeBgStatus();
     }, 6000);
     return () => clearInterval(id);
-  }, [fetchServerSnapshot]);
+  }, [fetchServerSnapshot, refreshNativeBgStatus]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const handleResume = () => {
+      if (document.visibilityState === 'visible') {
+        void (async () => {
+          await pullNativeBackgroundUpdates();
+          await fetchServerSnapshot();
+          await refreshNativeBgStatus();
+        })();
+      }
+    };
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('focus', handleResume);
+    return () => {
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('focus', handleResume);
+    };
+  }, [fetchServerSnapshot, refreshNativeBgStatus]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -927,12 +979,14 @@ export default function App() {
             alarms={triggeredAlarms}
             currency={preferences.currency}
             defaultBookmakerUrl={preferences.defaultBookmakerUrl}
-            isSoundPlaying={isSoundPlaying}
+            isSoundPlaying={isSoundPlaying || nativeBgStatus.ringing}
             onAcknowledge={(id) => void handleAcknowledge(id)}
             onResendPhone={(id) => void handleResendPhone(id)}
             onSilenceAll={() => {
               audioAlarm.stopLoop();
+              void stopNativeAlarmSound();
               setIsSoundPlaying(false);
+              setNativeBgStatus((prev) => ({ ...prev, ringing: false }));
             }}
             sendingPushId={sendingPushId}
           />
@@ -971,6 +1025,38 @@ export default function App() {
               </button>
             </div>
           )}
+
+          {/* Android Battery Optimization Notice (keeps alarms working when app is closed) */}
+          {isNativeApp() &&
+            nativeBgStatus.available &&
+            !nativeBgStatus.ignoringBatteryOptimizations &&
+            activeTab === 'watchlist' && (
+              <div className="mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-5 py-3.5 text-sm">
+                <div className="text-emerald-100">
+                  <span className="font-semibold text-emerald-300">
+                    Keep alarms running when closed:
+                  </span>{' '}
+                  Allow unrestricted battery usage so Android never pauses Odds Bell&apos;s background
+                  watcher while the screen is off or the app is closed.
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const allowed = await requestBatteryOptimizationExemption();
+                    setNativeBgStatus((prev) => ({
+                      ...prev,
+                      ignoringBatteryOptimizations: allowed,
+                    }));
+                    window.setTimeout(() => {
+                      void refreshNativeBgStatus();
+                    }, 1500);
+                  }}
+                  className="rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 transition-colors whitespace-nowrap shrink-0"
+                >
+                  Allow Background Running
+                </button>
+              </div>
+            )}
 
           {/* API Key Notice when live key not yet configured */}
           {status && !status.oddsApiConfigured && activeTab === 'watchlist' && (

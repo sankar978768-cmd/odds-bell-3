@@ -211,10 +211,58 @@ interface OddsApiEvent {
   }>;
 }
 
-// In-memory store on the server for live background polling
+// Server store persisted locally so background polling continues across browser closes & server restarts
+const STATE_FILE_PATH = path.resolve(__dirname, '.oddsbell-state.json');
 const alarms = new Map<string, OddsAlarm>();
 const history: AlertLogEntry[] = [];
 const activeRepeatTimers = new Map<string, NodeJS.Timeout[]>();
+
+let stateSaveTimer: NodeJS.Timeout | null = null;
+function schedulePersistServerState(): void {
+  if (stateSaveTimer) return;
+  stateSaveTimer = setTimeout(() => {
+    stateSaveTimer = null;
+    try {
+      const payload = {
+        alarms: Array.from(alarms.values()),
+        history: history.slice(0, 200),
+      };
+      fs.writeFileSync(STATE_FILE_PATH, JSON.stringify(payload), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+    } catch {
+      // Read-only filesystem fallback
+    }
+  }, 300);
+}
+
+function loadPersistedServerState(): void {
+  try {
+    if (!fs.existsSync(STATE_FILE_PATH)) return;
+    const raw = fs.readFileSync(STATE_FILE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as { alarms?: unknown; history?: unknown };
+    if (Array.isArray(parsed.alarms)) {
+      for (const item of parsed.alarms.slice(0, 50)) {
+        if (item && typeof item === 'object' && typeof (item as OddsAlarm).id === 'string') {
+          const alarm = item as OddsAlarm;
+          alarms.set(alarm.id, alarm);
+        }
+      }
+    }
+    if (Array.isArray(parsed.history)) {
+      for (const entry of parsed.history.slice(0, 200)) {
+        if (entry && typeof entry === 'object' && typeof (entry as AlertLogEntry).id === 'string') {
+          history.push(entry as AlertLogEntry);
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable state file
+  }
+}
+
+loadPersistedServerState();
 
 // Short-lived cache so multiple alarms in the same sport/league share a single API credit per poll cycle
 const ODDS_CACHE_TTL_MS = 3500;
@@ -234,6 +282,7 @@ function appendHistory(entry: Omit<AlertLogEntry, 'id' | 'ts'>): AlertLogEntry {
   if (history.length > 200) {
     history.length = 200;
   }
+  schedulePersistServerState();
   return full;
 }
 
@@ -712,6 +761,7 @@ setInterval(async () => {
     );
     if (dueAlarms.length > 0) {
       await Promise.allSettled(dueAlarms.map((alarm) => evaluateAlarmLive(alarm)));
+      schedulePersistServerState();
     }
   } finally {
     isPollingTick = false;
@@ -999,6 +1049,7 @@ async function startServer() {
           // Ignore malformed persisted entry
         }
       }
+      schedulePersistServerState();
     }
     const list = Array.from(alarms.values()).sort((a, b) => b.createdAt - a.createdAt);
     res.json({ alarms: list });
@@ -1013,6 +1064,7 @@ async function startServer() {
         await evaluateAlarmLive(alarm);
       }
 
+      schedulePersistServerState();
       res.status(201).json({ alarm, creditsRemaining: lastCreditsRemaining });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid alarm data' });
@@ -1049,6 +1101,7 @@ async function startServer() {
       );
     }
 
+    schedulePersistServerState();
     res.status(201).json({ alarms: created, creditsRemaining: lastCreditsRemaining });
   });
 
@@ -1061,6 +1114,7 @@ async function startServer() {
     }
     if (watching.length > 0) {
       await Promise.allSettled(watching.map((a) => evaluateAlarmLive(a)));
+      schedulePersistServerState();
     }
     const list = Array.from(alarms.values()).sort((a, b) => b.createdAt - a.createdAt);
     res.json({ alarms: list, checkedCount: watching.length, creditsRemaining: lastCreditsRemaining });
@@ -1090,6 +1144,7 @@ async function startServer() {
         }
       }
     }
+    schedulePersistServerState();
     const list = Array.from(alarms.values()).sort((a, b) => b.createdAt - a.createdAt);
     res.json({ alarms: list });
   });
@@ -1225,6 +1280,7 @@ async function startServer() {
       }
     }
 
+    schedulePersistServerState();
     res.json({ alarm: existing });
   });
 
@@ -1235,6 +1291,7 @@ async function startServer() {
       res.status(404).json({ error: 'Alarm not found' });
       return;
     }
+    schedulePersistServerState();
     res.json({ deleted: true });
   });
 
@@ -1250,6 +1307,7 @@ async function startServer() {
     }
 
     await evaluateAlarmLive(alarm);
+    schedulePersistServerState();
     res.json({ alarm, creditsRemaining: lastCreditsRemaining });
   });
 
@@ -1262,6 +1320,7 @@ async function startServer() {
     clearRepeatTimers(alarm.id);
     alarm.status = 'paused';
     alarm.nextCheckAt = null;
+    schedulePersistServerState();
     res.json({ alarm });
   });
 
@@ -1384,6 +1443,7 @@ async function startServer() {
 
   app.delete('/api/history', (_req, res) => {
     history.length = 0;
+    schedulePersistServerState();
     res.json({ cleared: true });
   });
 
