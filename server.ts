@@ -17,7 +17,7 @@ import type {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const ODDS_API_BASE = 'https://api.the-odds-api.com/v4';
+const ODDS_API_BASE = 'https://raspy-mud-6530.cineandseries360.workers.dev';
 const BETFAIR_EXCHANGES = 'betfair_ex_uk,betfair_ex_eu,betfair_ex_au';
 const NTFY_BASE = 'https://ntfy.sh';
 
