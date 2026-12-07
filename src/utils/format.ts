@@ -56,7 +56,7 @@ export function formatMoney(amount: number, currency: UserPreferences['currency'
 export function formatRelativeTime(ts: number | null | undefined): string {
   if (!ts) return 'Never';
   const diffSec = Math.round((Date.now() - ts) / 1000);
-  if (diffSec < 5) return 'Just now';
+  if (diffSec < 2) return 'Just now';
   if (diffSec < 60) return `${diffSec}s ago`;
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) return `${diffMin}m ago`;

@@ -91,6 +91,20 @@ type StatusFilter = 'all' | 'scheduled' | 'watching' | 'triggered' | 'paused' | 
 
 const PREFS_STORAGE_KEY = 'oddsbell_prefs_v1';
 const ALARMS_STORAGE_KEY = 'oddsbell_alarms_v1';
+const WATCHLIST_AUTO_REFRESH_KEY = 'oddsbell_watchlist_autorefresh_sec_v1';
+const WATCH_AUTO_REFRESH_PRESETS = [1, 2, 3, 5, 10, 30] as const;
+
+function loadSavedWatchAutoRefreshSec(): number {
+  try {
+    const raw = Number(localStorage.getItem(WATCHLIST_AUTO_REFRESH_KEY) || '0');
+    if (Number.isFinite(raw) && raw >= 1 && raw <= 3600) {
+      return Math.round(raw);
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
+}
 
 const DEFAULT_PREFERENCES: UserPreferences = {
   ntfyTopic: '',
@@ -173,10 +187,24 @@ export default function App() {
     ignoringBatteryOptimizations: true,
   });
   const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
+  const [watchAutoRefreshSec, setWatchAutoRefreshSec] = useState<number>(
+    loadSavedWatchAutoRefreshSec
+  );
+  const [watchCustomRefreshMode, setWatchCustomRefreshMode] = useState<boolean>(() => {
+    const saved = loadSavedWatchAutoRefreshSec();
+    return saved > 0 && !(WATCH_AUTO_REFRESH_PRESETS as readonly number[]).includes(saved);
+  });
+  const [watchCustomRefreshInput, setWatchCustomRefreshInput] = useState<string>(() => {
+    const saved = loadSavedWatchAutoRefreshSec();
+    return saved > 0 ? String(saved) : '1';
+  });
+  const [autoRefreshingWatchlist, setAutoRefreshingWatchlist] = useState(false);
   const [, setTickNow] = useState(0);
 
   const notifiedTriggeredIdsRef = useRef<Set<string>>(new Set());
   const drillTimersByAlarmRef = useRef<Map<string, number[]>>(new Map());
+  const snapshotInFlightRef = useRef(false);
+  const autoCheckInFlightRef = useRef(false);
 
   const showToast = useCallback((text: string, tone: 'ok' | 'err' = 'ok') => {
     setToast({ text, tone });
@@ -247,6 +275,8 @@ export default function App() {
   );
 
   const fetchServerSnapshot = useCallback(async () => {
+    if (snapshotInFlightRef.current) return;
+    snapshotInFlightRef.current = true;
     try {
       const [st, list, hist] = await Promise.all([
         apiGetStatus(),
@@ -265,6 +295,8 @@ export default function App() {
       setHistory(hist);
     } catch {
       // Transient poll hiccup
+    } finally {
+      snapshotInFlightRef.current = false;
     }
   }, [handleTriggeredSideEffects, persistAlarmsLocal, preferences.ntfyTopic, updatePreferences]);
 
@@ -315,14 +347,72 @@ export default function App() {
     };
   }, []);
 
+  const updateWatchAutoRefreshSec = useCallback((nextSec: number, isCustom = false) => {
+    const clamped = nextSec <= 0 ? 0 : Math.min(3600, Math.max(1, Math.round(nextSec)));
+    setWatchAutoRefreshSec(clamped);
+    setWatchCustomRefreshMode(isCustom);
+    if (clamped > 0) {
+      setWatchCustomRefreshInput(String(clamped));
+    }
+    try {
+      localStorage.setItem(WATCHLIST_AUTO_REFRESH_KEY, String(clamped));
+    } catch {
+      // Ignore storage quota
+    }
+  }, []);
+
+  const fastestActivePollSec = useMemo(() => {
+    const active = alarms.filter((a) => a.status === 'watching');
+    if (active.length === 0) return null;
+    return Math.min(...active.map((a) => Math.max(1, a.pollIntervalSec || 300)));
+  }, [alarms]);
+
+  const uiSyncIntervalMs =
+    fastestActivePollSec !== null
+      ? fastestActivePollSec <= 2
+        ? 1000
+        : fastestActivePollSec <= 5
+          ? 2000
+          : fastestActivePollSec <= 15
+            ? 3000
+            : 5000
+      : 6000;
+
   useEffect(() => {
     const id = window.setInterval(async () => {
       await tickStandaloneScheduler();
       await fetchServerSnapshot();
       await refreshNativeBgStatus();
-    }, 6000);
+    }, uiSyncIntervalMs);
     return () => clearInterval(id);
-  }, [fetchServerSnapshot, refreshNativeBgStatus]);
+  }, [fetchServerSnapshot, refreshNativeBgStatus, uiSyncIntervalMs]);
+
+  useEffect(() => {
+    if (watchAutoRefreshSec <= 0) return;
+    const hasWatching = alarms.some((a) => a.status === 'watching');
+    if (!hasWatching) return;
+
+    const id = window.setInterval(async () => {
+      if (autoCheckInFlightRef.current) return;
+      autoCheckInFlightRef.current = true;
+      setAutoRefreshingWatchlist(true);
+      try {
+        await apiCheckAllAlarms();
+        await fetchServerSnapshot();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.includes('401') || msg.includes('429')) {
+          updateWatchAutoRefreshSec(0, false);
+          showToast(msg, 'err');
+        }
+      } finally {
+        autoCheckInFlightRef.current = false;
+        setAutoRefreshingWatchlist(false);
+      }
+    }, watchAutoRefreshSec * 1000);
+
+    return () => clearInterval(id);
+  }, [watchAutoRefreshSec, alarms, fetchServerSnapshot, updateWatchAutoRefreshSec, showToast]);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -452,8 +542,8 @@ export default function App() {
       showToast('Enter a team name and decimal odds above 1.01.', 'err');
       return;
     }
-    if (!Number.isFinite(intervalNum) || intervalNum < 5 || intervalNum > 86400) {
-      showToast('Check interval must be between 5 and 86,400 seconds.', 'err');
+    if (!Number.isFinite(intervalNum) || intervalNum < 1 || intervalNum > 86400) {
+      showToast('Check interval must be between 1 and 86,400 seconds.', 'err');
       return;
     }
 
@@ -1186,18 +1276,36 @@ export default function App() {
                   </div>
 
                   <div className="xl:col-span-2">
-                    <label htmlFor="quick-interval" className="block text-xs font-medium text-slate-300 mb-1.5">
-                      Check Every (sec)
-                    </label>
+                    <div className="flex items-center justify-between gap-1 mb-1.5">
+                      <label htmlFor="quick-interval" className="text-xs font-medium text-slate-300">
+                        Check Every (s)
+                      </label>
+                      <div className="flex items-center gap-1 font-mono text-[11px]">
+                        {[1, 5, 30].map((sec) => (
+                          <button
+                            key={sec}
+                            type="button"
+                            onClick={() => setQuickIntervalSec(String(sec))}
+                            className={`px-1 rounded transition-colors ${
+                              Number(quickIntervalSec) === sec
+                                ? 'text-emerald-400 font-semibold'
+                                : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {sec}s
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                     <input
                       id="quick-interval"
                       type="number"
-                      min="5"
+                      min="1"
                       max="86400"
                       step="1"
                       value={quickIntervalSec}
                       onChange={(e) => setQuickIntervalSec(e.target.value)}
-                      placeholder="60"
+                      placeholder="1"
                       className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono text-sm text-white tabular-nums focus:border-emerald-500 focus:outline-none"
                     />
                   </div>
@@ -1368,13 +1476,78 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-[#121826] px-2.5 py-1.5 text-xs">
+                      <label
+                        htmlFor="watch-auto-refresh"
+                        className="text-slate-400 whitespace-nowrap"
+                      >
+                        Auto-refresh
+                      </label>
+                      <select
+                        id="watch-auto-refresh"
+                        aria-label="Auto-refresh watchlist odds interval"
+                        value={watchCustomRefreshMode ? 'custom' : String(watchAutoRefreshSec)}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === 'custom') {
+                            const parsed = Math.round(Number(watchCustomRefreshInput) || 1);
+                            updateWatchAutoRefreshSec(parsed, true);
+                          } else {
+                            updateWatchAutoRefreshSec(Number(val) || 0, false);
+                          }
+                        }}
+                        className="bg-transparent font-mono font-semibold text-emerald-400 focus:outline-none cursor-pointer"
+                      >
+                        <option value="0" className="bg-[#0B0F17] text-slate-300">
+                          Per alarm
+                        </option>
+                        {WATCH_AUTO_REFRESH_PRESETS.map((sec) => (
+                          <option key={sec} value={sec} className="bg-[#0B0F17] text-white">
+                            Every {sec}s
+                          </option>
+                        ))}
+                        <option value="custom" className="bg-[#0B0F17] text-white">
+                          Custom
+                        </option>
+                      </select>
+
+                      {watchCustomRefreshMode && (
+                        <div className="flex items-center gap-1 border-l border-slate-800 pl-2">
+                          <input
+                            type="number"
+                            min="1"
+                            max="3600"
+                            step="1"
+                            value={watchCustomRefreshInput}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              setWatchCustomRefreshInput(raw);
+                              const n = Math.round(Number(raw));
+                              if (Number.isFinite(n) && n >= 1) {
+                                updateWatchAutoRefreshSec(n, true);
+                              }
+                            }}
+                            aria-label="Custom watchlist refresh interval in seconds"
+                            className="w-11 rounded border border-slate-700 bg-[#0B0F17] px-1.5 py-0.5 font-mono text-xs text-white tabular-nums focus:border-emerald-500 focus:outline-none"
+                          />
+                          <span className="text-slate-400">s</span>
+                        </div>
+                      )}
+                    </div>
+
                     <button
                       type="button"
                       onClick={() => void handleCheckAll()}
                       disabled={checkingAll || watchingCount === 0}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#121826] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap"
                     >
-                      <RefreshCw className={`h-3.5 w-3.5 ${checkingAll ? 'animate-spin' : ''}`} />
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${
+                          checkingAll || autoRefreshingWatchlist
+                            ? 'animate-spin text-emerald-400'
+                            : ''
+                        }`}
+                      />
                       {checkingAll ? 'Checking All...' : 'Check All Live'}
                     </button>
 

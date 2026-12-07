@@ -75,10 +75,12 @@ const QUICK_MATCH_PRESETS: Array<{ matchLabel: string; team: string; sportKey: s
 const TARGET_PRESETS = [1.2, 1.3, 1.4, 1.5, 1.8, 2.0];
 
 const INTERVAL_PRESETS: Array<{ label: string; seconds: number }> = [
+  { label: '1s', seconds: 1 },
+  { label: '2s', seconds: 2 },
+  { label: '5s', seconds: 5 },
   { label: '10s', seconds: 10 },
   { label: '30s', seconds: 30 },
   { label: '60s', seconds: 60 },
-  { label: '3m', seconds: 180 },
   { label: '5m', seconds: 300 },
 ];
 
@@ -326,7 +328,7 @@ export const AlarmModal: React.FC<AlarmModalProps> = ({
     (Number(intervalValueStr) || 0) * (intervalUnit === 'min' ? 60 : 1)
   );
   const validInterval =
-    Number.isFinite(computedIntervalSec) && computedIntervalSec >= 5 && computedIntervalSec <= 86400;
+    Number.isFinite(computedIntervalSec) && computedIntervalSec >= 1 && computedIntervalSec <= 86400;
 
   const timedWindow =
     durationMode === 'timed'
@@ -380,7 +382,7 @@ export const AlarmModal: React.FC<AlarmModalProps> = ({
     if (!validateBookmakerUrl()) return;
 
     if (!validInterval) {
-      setError('Check interval must be between 5 seconds and 24 hours.');
+      setError('Check interval must be between 1 second and 24 hours.');
       return;
     }
     if (durationMode === 'timed') {
@@ -876,7 +878,7 @@ export const AlarmModal: React.FC<AlarmModalProps> = ({
                   <input
                     id="alarm-interval"
                     type="number"
-                    min={intervalUnit === 'sec' ? 5 : 1}
+                    min={1}
                     max={intervalUnit === 'sec' ? 86400 : 1440}
                     step="1"
                     value={intervalValueStr}

@@ -94,7 +94,7 @@ let standaloneCreditsRemaining: number | null = null;
 let standaloneCreditsUsed: number | null = null;
 let lastDetectedMode: 'server' | 'standalone' = 'server';
 
-const ODDS_CACHE_TTL_MS = 3500;
+const ODDS_CACHE_TTL_MS = 800;
 const directOddsCache = new Map<string, { ts: number; events: OddsApiEvent[] }>();
 
 interface OddsApiEvent {
@@ -385,7 +385,7 @@ function buildStandaloneAlarm(
   const direction: TriggerDirection =
     body.direction === 'down' || body.direction === 'up' ? body.direction : 'auto';
   const targetOdds = Number(clamp(body.targetOdds, 1.01, 1000, 1.3).toFixed(2));
-  const pollIntervalSec = Math.round(clamp(body.pollIntervalSec, 5, 86400, 300));
+  const pollIntervalSec = Math.round(clamp(body.pollIntervalSec, 1, 86400, 300));
   const stake = Number(clamp(body.stake, 0, 1_000_000, 1000).toFixed(2));
   const repeatAlerts = Math.round(clamp(body.repeatAlerts, 1, 3, 3));
   const sportKey = validateSportKey(body.sportKey);
@@ -534,13 +534,16 @@ async function directFetchOddsApi<T>(
 async function directFetchSportOdds(
   sportKey: string,
   exchangeOnly: boolean,
-  includeLay: boolean
+  includeLay: boolean,
+  bypassCache = false
 ): Promise<OddsApiEvent[]> {
   if (!SPORT_KEY_REGEX.test(sportKey)) throw new Error('Invalid sport key.');
   const cacheKey = `${sportKey}:${exchangeOnly ? 'ex' : 'all'}:${includeLay && exchangeOnly ? 'lay' : 'h2h'}`;
-  const cached = directOddsCache.get(cacheKey);
-  if (cached && Date.now() - cached.ts < ODDS_CACHE_TTL_MS) {
-    return cached.events;
+  if (!bypassCache) {
+    const cached = directOddsCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < ODDS_CACHE_TTL_MS) {
+      return cached.events;
+    }
   }
 
   const params: Record<string, string> = {
@@ -1074,9 +1077,11 @@ export async function apiGetSports(): Promise<{
 
 export async function apiGetEvents(
   sportKey: string,
-  exchangeOnly: boolean
+  exchangeOnly: boolean,
+  bypassCache = false
 ): Promise<{ events: LiveEventSummary[]; creditsRemaining: number | null }> {
   const qs = new URLSearchParams({ sport: sportKey, exchangeOnly: String(exchangeOnly) });
+  if (bypassCache) qs.set('fresh', '1');
   const res = await safeBackendFetch<{ events: LiveEventSummary[]; creditsRemaining: number | null }>(
     `/api/events?${qs.toString()}`
   );
@@ -1084,7 +1089,7 @@ export async function apiGetEvents(
   if (res.kind === 'http_error') throw new Error(res.error);
 
   lastDetectedMode = 'standalone';
-  const rawEvents = await directFetchSportOdds(sportKey, exchangeOnly, true);
+  const rawEvents = await directFetchSportOdds(sportKey, exchangeOnly, true, bypassCache);
   return {
     events: summarizeEvents(rawEvents),
     creditsRemaining: standaloneCreditsRemaining,
@@ -1207,7 +1212,7 @@ export async function apiUpdateAlarm(
     existing.resolvedSportKey = sk !== 'auto_cricket' ? sk : undefined;
   }
   if (patch.pollIntervalSec !== undefined) {
-    existing.pollIntervalSec = Math.round(clamp(patch.pollIntervalSec, 5, 86400, existing.pollIntervalSec));
+    existing.pollIntervalSec = Math.round(clamp(patch.pollIntervalSec, 1, 86400, existing.pollIntervalSec));
   }
   if (patch.scheduleStartAt !== undefined || patch.scheduleEndAt !== undefined) {
     const sStart = typeof patch.scheduleStartAt === 'number' ? Math.round(patch.scheduleStartAt) : null;

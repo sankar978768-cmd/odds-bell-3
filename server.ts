@@ -265,7 +265,7 @@ function loadPersistedServerState(): void {
 loadPersistedServerState();
 
 // Short-lived cache so multiple alarms in the same sport/league share a single API credit per poll cycle
-const ODDS_CACHE_TTL_MS = 3500;
+const ODDS_CACHE_TTL_MS = 800;
 const oddsFetchCache = new Map<string, { ts: number; events: OddsApiEvent[] }>();
 const inflightOddsFetches = new Map<string, Promise<OddsApiEvent[]>>();
 
@@ -712,7 +712,7 @@ async function evaluateAlarmLive(alarm: OddsAlarm): Promise<OddsAlarm> {
   }
 }
 
-// Background scheduler activates timed alarms at start time, expires them at end time, and polls due alarms every 2s
+// Background scheduler activates timed alarms at start time, expires them at end time, and checks due alarms every 500ms (supporting 1s intervals)
 let isPollingTick = false;
 setInterval(async () => {
   const now = Date.now();
@@ -766,7 +766,7 @@ setInterval(async () => {
   } finally {
     isPollingTick = false;
   }
-}, 2000);
+}, 500);
 
 function buildAlarmFromPayload(
   body: Record<string, unknown>,
@@ -782,7 +782,7 @@ function buildAlarmFromPayload(
   const direction: TriggerDirection =
     body.direction === 'down' || body.direction === 'up' ? body.direction : 'auto';
   const targetOdds = Number(clampNumber(body.targetOdds, 1.01, 1000, 1.3).toFixed(2));
-  const pollIntervalSec = Math.round(clampNumber(body.pollIntervalSec, 5, 86400, 300));
+  const pollIntervalSec = Math.round(clampNumber(body.pollIntervalSec, 1, 86400, 300));
   const stake = Number(clampNumber(body.stake, 0, 1000000, 1000).toFixed(2));
   const repeatAlerts = Math.round(clampNumber(body.repeatAlerts, 1, 3, 3));
   const sportKey = validateSportKey(body.sportKey);
@@ -1007,6 +1007,7 @@ async function startServer() {
     const sportKey = typeof req.query.sport === 'string' ? req.query.sport.trim().toLowerCase() : '';
     const exchangeOnly = req.query.exchangeOnly !== 'false';
     const teamFilter = typeof req.query.team === 'string' ? req.query.team.trim() : '';
+    const fresh = req.query.fresh === '1' || req.query.fresh === 'true';
 
     if (!SPORT_KEY_REGEX.test(sportKey)) {
       res.status(400).json({ error: 'Invalid sport key parameter.' });
@@ -1014,7 +1015,7 @@ async function startServer() {
     }
 
     try {
-      const rawEvents = await fetchOddsForSport(sportKey, exchangeOnly, true);
+      const rawEvents = await fetchOddsForSport(sportKey, exchangeOnly, true, fresh);
       const filtered = teamFilter ? matchEventsByTeam(rawEvents, teamFilter) : rawEvents;
       res.json({
         events: summarizeLiveEvents(filtered),
@@ -1184,7 +1185,7 @@ async function startServer() {
       existing.resolvedSportKey = sk !== 'auto_cricket' ? sk : undefined;
     }
     if (body.pollIntervalSec !== undefined) {
-      existing.pollIntervalSec = Math.round(clampNumber(body.pollIntervalSec, 5, 86400, existing.pollIntervalSec));
+      existing.pollIntervalSec = Math.round(clampNumber(body.pollIntervalSec, 1, 86400, existing.pollIntervalSec));
       if (existing.status === 'watching') {
         existing.nextCheckAt = Date.now() + existing.pollIntervalSec * 1000;
       }

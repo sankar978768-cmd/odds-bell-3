@@ -1,8 +1,28 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BellRing, Check, Layers, RefreshCw, Search, Trash2 } from 'lucide-react';
 import type { LiveEventSummary, MarketSide, OddsAlarm, SportInfo } from '../types';
 import { apiGetEvents, apiGetSports } from '../utils/apiClient';
-import { computeScheduleTimestamps, formatOdds, formatScheduleWindow } from '../utils/format';
+import {
+  computeScheduleTimestamps,
+  formatOdds,
+  formatRelativeTime,
+  formatScheduleWindow,
+} from '../utils/format';
+
+const MARKETS_AUTO_REFRESH_KEY = 'oddsbell_markets_autorefresh_sec_v1';
+const AUTO_REFRESH_PRESETS = [1, 2, 3, 5, 10, 30] as const;
+
+function loadSavedAutoRefreshSec(): number {
+  try {
+    const raw = Number(localStorage.getItem(MARKETS_AUTO_REFRESH_KEY) || '0');
+    if (Number.isFinite(raw) && raw >= 1 && raw <= 3600) {
+      return Math.round(raw);
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
+}
 
 export interface SelectedMarketPick {
   pickKey: string;
@@ -51,7 +71,19 @@ export const LiveMarketsView: React.FC<LiveMarketsViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [loadingSports, setLoadingSports] = useState(false);
   const [loadingEvents, setLoadingEvents] = useState(false);
+  const [refreshingEvents, setRefreshingEvents] = useState(false);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(null);
+  const [autoRefreshSec, setAutoRefreshSec] = useState<number>(loadSavedAutoRefreshSec);
+  const [customRefreshMode, setCustomRefreshMode] = useState<boolean>(() => {
+    const saved = loadSavedAutoRefreshSec();
+    return saved > 0 && !(AUTO_REFRESH_PRESETS as readonly number[]).includes(saved);
+  });
+  const [customRefreshInput, setCustomRefreshInput] = useState<string>(() => {
+    const saved = loadSavedAutoRefreshSec();
+    return saved > 0 ? String(saved) : '1';
+  });
   const [error, setError] = useState<string | null>(null);
+  const fetchInFlightRef = useRef(false);
 
   // Multi-match selection queue persists across competition switches!
   const [selectedPicks, setSelectedPicks] = useState<SelectedMarketPick[]>([]);
@@ -99,26 +131,69 @@ export const LiveMarketsView: React.FC<LiveMarketsViewProps> = ({
     };
   }, [oddsApiConfigured]);
 
-  const fetchEvents = async (sportKey: string, exOnly: boolean) => {
-    if (!sportKey || !oddsApiConfigured) return;
-    setLoadingEvents(true);
-    setError(null);
-    try {
-      const data = await apiGetEvents(sportKey, exOnly);
-      setEvents(data.events || []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to fetch live odds');
-      setEvents([]);
-    } finally {
-      setLoadingEvents(false);
+  const updateAutoRefreshSec = useCallback((nextSec: number, isCustom = false) => {
+    const clamped = nextSec <= 0 ? 0 : Math.min(3600, Math.max(1, Math.round(nextSec)));
+    setAutoRefreshSec(clamped);
+    setCustomRefreshMode(isCustom);
+    if (clamped > 0) {
+      setCustomRefreshInput(String(clamped));
     }
-  };
+    try {
+      localStorage.setItem(MARKETS_AUTO_REFRESH_KEY, String(clamped));
+    } catch {
+      // Ignore storage quota
+    }
+  }, []);
+
+  const fetchEvents = useCallback(
+    async (sportKey: string, exOnly: boolean, silent = false, bypassCache = false) => {
+      if (!sportKey || !oddsApiConfigured) return;
+      if (silent && fetchInFlightRef.current) return;
+      fetchInFlightRef.current = true;
+      if (silent) {
+        setRefreshingEvents(true);
+      } else {
+        setLoadingEvents(true);
+        setError(null);
+      }
+      try {
+        const data = await apiGetEvents(sportKey, exOnly, bypassCache);
+        setEvents(data.events || []);
+        setLastRefreshedAt(Date.now());
+        setError(null);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to fetch live odds';
+        setError(msg);
+        if (!silent) {
+          setEvents([]);
+        } else if (msg.includes('401') || msg.includes('429')) {
+          updateAutoRefreshSec(0, false);
+        }
+      } finally {
+        fetchInFlightRef.current = false;
+        if (silent) {
+          setRefreshingEvents(false);
+        } else {
+          setLoadingEvents(false);
+        }
+      }
+    },
+    [oddsApiConfigured, updateAutoRefreshSec]
+  );
 
   useEffect(() => {
     if (selectedSport && oddsApiConfigured) {
-      void fetchEvents(selectedSport, exchangeOnly);
+      void fetchEvents(selectedSport, exchangeOnly, false, false);
     }
-  }, [selectedSport, exchangeOnly, oddsApiConfigured]);
+  }, [selectedSport, exchangeOnly, oddsApiConfigured, fetchEvents]);
+
+  useEffect(() => {
+    if (!selectedSport || !oddsApiConfigured || autoRefreshSec <= 0) return;
+    const id = window.setInterval(() => {
+      void fetchEvents(selectedSport, exchangeOnly, true, true);
+    }, autoRefreshSec * 1000);
+    return () => clearInterval(id);
+  }, [selectedSport, exchangeOnly, oddsApiConfigured, autoRefreshSec, fetchEvents]);
 
   const toggleTeamSelection = (ev: LiveEventSummary, teamName: string) => {
     const pickKey = `${ev.id}::${teamName}`;
@@ -163,8 +238,8 @@ export const LiveMarketsView: React.FC<LiveMarketsViewProps> = ({
   const handleArmAllSelected = async () => {
     if (selectedPicks.length === 0) return;
     const intervalNum = Math.round(Number(batchIntervalSec));
-    if (!Number.isFinite(intervalNum) || intervalNum < 5 || intervalNum > 86400) {
-      setError('Check interval must be between 5 and 86,400 seconds.');
+    if (!Number.isFinite(intervalNum) || intervalNum < 1 || intervalNum > 86400) {
+      setError('Check interval must be between 1 and 86,400 seconds.');
       return;
     }
 
@@ -299,9 +374,9 @@ export const LiveMarketsView: React.FC<LiveMarketsViewProps> = ({
                 <span>Every (s):</span>
                 <input
                   type="number"
-                  min="5"
+                  min="1"
                   max="86400"
-                  step="5"
+                  step="1"
                   value={batchIntervalSec}
                   onChange={(e) => setBatchIntervalSec(e.target.value)}
                   aria-label="Check interval in seconds"
@@ -483,15 +558,81 @@ export const LiveMarketsView: React.FC<LiveMarketsViewProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void fetchEvents(selectedSport, exchangeOnly)}
-          disabled={loadingEvents || !selectedSport}
-          className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-700 bg-[#0B0F17] px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-        >
-          <RefreshCw className={`h-4 w-4 ${loadingEvents ? 'animate-spin' : ''}`} />
-          Refresh Odds
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0B0F17] px-2.5 py-1.5 text-xs">
+            <label htmlFor="markets-auto-refresh" className="text-slate-400 whitespace-nowrap">
+              Refresh every
+            </label>
+            <select
+              id="markets-auto-refresh"
+              aria-label="Auto-refresh odds interval"
+              value={customRefreshMode ? 'custom' : String(autoRefreshSec)}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val === 'custom') {
+                  const parsed = Math.round(Number(customRefreshInput) || 1);
+                  updateAutoRefreshSec(parsed, true);
+                } else {
+                  updateAutoRefreshSec(Number(val) || 0, false);
+                }
+              }}
+              className="bg-transparent font-mono font-semibold text-emerald-400 focus:outline-none cursor-pointer"
+            >
+              <option value="0" className="bg-[#0B0F17] text-slate-300">
+                Off
+              </option>
+              {AUTO_REFRESH_PRESETS.map((sec) => (
+                <option key={sec} value={sec} className="bg-[#0B0F17] text-white">
+                  {sec}s
+                </option>
+              ))}
+              <option value="custom" className="bg-[#0B0F17] text-white">
+                Custom
+              </option>
+            </select>
+
+            {customRefreshMode && (
+              <div className="flex items-center gap-1 border-l border-slate-800 pl-2">
+                <input
+                  type="number"
+                  min="1"
+                  max="3600"
+                  step="1"
+                  value={customRefreshInput}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setCustomRefreshInput(raw);
+                    const n = Math.round(Number(raw));
+                    if (Number.isFinite(n) && n >= 1) {
+                      updateAutoRefreshSec(n, true);
+                    }
+                  }}
+                  aria-label="Custom auto-refresh interval in seconds"
+                  className="w-12 rounded border border-slate-700 bg-[#121826] px-1.5 py-0.5 font-mono text-xs text-white tabular-nums focus:border-emerald-500 focus:outline-none"
+                />
+                <span className="text-slate-400">s</span>
+              </div>
+            )}
+
+            {lastRefreshedAt && (
+              <span className="hidden sm:inline border-l border-slate-800 pl-2 font-mono text-[11px] text-slate-400 tabular-nums">
+                {formatRelativeTime(lastRefreshedAt)}
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void fetchEvents(selectedSport, exchangeOnly, false, true)}
+            disabled={loadingEvents || refreshingEvents || !selectedSport}
+            className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-700 bg-[#0B0F17] px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            <RefreshCw
+              className={`h-4 w-4 ${loadingEvents || refreshingEvents ? 'animate-spin text-emerald-400' : ''}`}
+            />
+            Refresh Odds
+          </button>
+        </div>
       </div>
 
       {error && (

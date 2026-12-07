@@ -454,19 +454,19 @@ export const PhoneAudioView: React.FC<PhoneAudioViewProps> = ({
                 <input
                   id="pref-interval"
                   type="number"
-                  min="5"
+                  min="1"
                   max="86400"
-                  step="5"
+                  step="1"
                   value={preferences.defaultPollIntervalSec}
                   onChange={(e) => {
-                    const num = Math.round(Number(e.target.value) || 5);
+                    const num = Math.round(Number(e.target.value) || 1);
                     onUpdatePreferences({
-                      defaultPollIntervalSec: Math.min(86400, Math.max(5, num)),
+                      defaultPollIntervalSec: Math.min(86400, Math.max(1, num)),
                     });
                   }}
                   className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono text-sm text-white tabular-nums focus:border-emerald-500 focus:outline-none"
                 />
-                <p className="mt-1 text-[11px] text-slate-400">Any interval from 5s to 24h.</p>
+                <p className="mt-1 text-[11px] text-slate-400">Any interval from 1s to 24h.</p>
               </div>
 
               <div>

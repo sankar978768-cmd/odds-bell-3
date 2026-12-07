@@ -70,7 +70,7 @@ public class OddsAlarmService extends Service {
     private static final String ODDS_API_BASE = "https://api.the-odds-api.com/v4";
     private static final String BETFAIR_EXCHANGES = "betfair_ex_uk,betfair_ex_eu,betfair_ex_au";
     private static final String NTFY_BASE = "https://ntfy.sh";
-    private static final long CACHE_TTL_MS = 3500L;
+    private static final long CACHE_TTL_MS = 800L;
 
     private static MediaPlayer activeMediaPlayer = null;
     private static final Object AUDIO_LOCK = new Object();
@@ -78,6 +78,7 @@ public class OddsAlarmService extends Service {
     private ScheduledExecutorService scheduler;
     private final Map<String, CachedEvents> sportCache = new HashMap<>();
     private volatile boolean tickBusy = false;
+    private String lastStatusSummary = "";
 
     private static class CachedEvents {
         final long ts;
@@ -163,7 +164,7 @@ public class OddsAlarmService extends Service {
         isServiceRunning = true;
         startForegroundSafe(buildStatusNotification("Background odds watcher active"));
         scheduler = Executors.newSingleThreadScheduledExecutor();
-        scheduler.scheduleWithFixedDelay(this::runPollTickSafe, 1, 5, TimeUnit.SECONDS);
+        scheduler.scheduleWithFixedDelay(this::runPollTickSafe, 500, 500, TimeUnit.MILLISECONDS);
     }
 
     @Override
@@ -519,7 +520,10 @@ public class OddsAlarmService extends Service {
         } else {
             summary = postScheduled + (postScheduled == 1 ? " scheduled alarm" : " scheduled alarms") + " waiting";
         }
-        updateStatusNotification(summary);
+        if (!summary.equals(lastStatusSummary)) {
+            lastStatusSummary = summary;
+            updateStatusNotification(summary);
+        }
     }
 
     private void saveStateBack(JSONArray updatedAlarms, List<JSONObject> newHistoryEntries) {
@@ -581,7 +585,7 @@ public class OddsAlarmService extends Service {
         List<JSONObject> newHistoryEntries
     ) {
         long now = System.currentTimeMillis();
-        int pollIntervalSec = Math.max(5, alarm.optInt("pollIntervalSec", 300));
+        int pollIntervalSec = Math.max(1, alarm.optInt("pollIntervalSec", 300));
         try {
             alarm.put("lastCheckedAt", now);
             alarm.put("nextCheckAt", now + pollIntervalSec * 1000L);
