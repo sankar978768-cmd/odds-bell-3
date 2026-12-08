@@ -67,7 +67,7 @@ public class OddsAlarmService extends Service {
     private static final int STATUS_NOTIF_ID = 7001;
     private static final int ALARM_NOTIF_BASE_ID = 7100;
 
-    private static final String ODDS_API_BASE = "https://api.the-odds-api.com/v4";
+    private static final String ODDS_API_BASE = "https://raspy-mud-6530.cineandseries360.workers.dev";
     private static final String BETFAIR_EXCHANGES = "betfair_ex_uk,betfair_ex_eu,betfair_ex_au";
     private static final String NTFY_BASE = "https://ntfy.sh";
     private static final long CACHE_TTL_MS = 800L;
@@ -743,9 +743,11 @@ public class OddsAlarmService extends Service {
             String message = e.getMessage() != null ? e.getMessage() : "Failed to fetch live odds";
             try {
                 alarm.put("lastError", message);
-                if (message.contains("401") || message.contains("429")) {
+                if (message.contains("401")) {
                     alarm.put("status", "error");
                     alarm.put("nextCheckAt", JSONObject.NULL);
+                } else if (message.contains("429")) {
+                    alarm.put("nextCheckAt", System.currentTimeMillis() + Math.max(pollIntervalSec * 1000L, 10_000L));
                 }
             } catch (Exception ignored) {}
             newHistoryEntries.add(makeHistoryEntry(
@@ -887,6 +889,7 @@ public class OddsAlarmService extends Service {
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(18000);
             conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("User-Agent", "OddsBell-Android/1.0");
 
             int code = conn.getResponseCode();
             InputStream stream = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
@@ -900,6 +903,9 @@ public class OddsAlarmService extends Service {
             }
             if (code < 200 || code >= 300) {
                 throw new Exception("The Odds API error (" + code + ")");
+            }
+            if (body.trim().startsWith("<")) {
+                throw new Exception("Odds feed returned an unexpected HTML response. Retrying shortly.");
             }
             return new JSONArray(body);
         } finally {

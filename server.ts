@@ -697,9 +697,11 @@ async function evaluateAlarmLive(alarm: OddsAlarm): Promise<OddsAlarm> {
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to fetch live odds';
     alarm.lastError = message;
-    if (message.includes('401') || message.includes('429')) {
+    if (message.includes('401')) {
       alarm.status = 'error';
       alarm.nextCheckAt = null;
+    } else if (message.includes('429')) {
+      alarm.nextCheckAt = Date.now() + Math.max(alarm.pollIntervalSec * 1000, 10_000);
     }
     appendHistory({
       alarmId: alarm.id,
