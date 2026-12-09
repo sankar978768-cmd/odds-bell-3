@@ -17,7 +17,7 @@ import {
 } from './nativeBackground';
 
 const ODDS_API_BASE = 'https://raspy-mud-6530.cineandseries360.workers.dev';
-const BETFAIR_EXCHANGES = 'betfair_ex_uk,betfair_ex_eu,betfair_ex_au';
+const CREX_EXCHANGE_BOOKMAKERS = 'betfair_ex_uk,betfair_ex_eu,betfair_ex_au';
 const NTFY_BASE = 'https://ntfy.sh';
 
 const ODDS_KEY_REGEX = /^[A-Za-z0-9_-]{8,128}$/;
@@ -104,6 +104,8 @@ interface OddsApiEvent {
   commence_time: string;
   home_team: string;
   away_team: string;
+  is_live?: boolean;
+  has_active_odds?: boolean;
   bookmakers?: Array<{
     key: string;
     title: string;
@@ -385,7 +387,7 @@ function buildStandaloneAlarm(
   const direction: TriggerDirection =
     body.direction === 'down' || body.direction === 'up' ? body.direction : 'auto';
   const targetOdds = Number(clamp(body.targetOdds, 1.01, 1000, 1.3).toFixed(2));
-  const pollIntervalSec = Math.round(clamp(body.pollIntervalSec, 1, 86400, 300));
+  const pollIntervalSec = Math.round(clamp(body.pollIntervalSec, 1, 86400, 5));
   const stake = Number(clamp(body.stake, 0, 1_000_000, 1000).toFixed(2));
   const repeatAlerts = Math.round(clamp(body.repeatAlerts, 1, 3, 3));
   const sportKey = validateSportKey(body.sportKey);
@@ -551,7 +553,7 @@ async function directFetchSportOdds(
     oddsFormat: 'decimal',
   };
   if (exchangeOnly) {
-    params.bookmakers = BETFAIR_EXCHANGES;
+    params.bookmakers = CREX_EXCHANGE_BOOKMAKERS;
   } else {
     params.regions = 'uk,eu,au';
   }
@@ -608,6 +610,10 @@ function summarizeEvents(events: OddsApiEvent[]): LiveEventSummary[] {
         homeTeam: ev.home_team,
         awayTeam: ev.away_team,
         commenceTime: ev.commence_time,
+        ...(typeof ev.is_live === 'boolean' ? { is_live: ev.is_live } : {}),
+        ...(typeof ev.has_active_odds === 'boolean'
+          ? { has_active_odds: ev.has_active_odds }
+          : {}),
         outcomes: Array.from(teamMap.values()),
       };
     });
@@ -1361,19 +1367,22 @@ export async function apiBulkStatus(status: 'watching' | 'paused'): Promise<void
 }
 
 export async function apiAcknowledgeAlarm(id: string): Promise<void> {
-  void stopNativeAlarmSound();
+  const localList = loadLocalAlarms();
+  const localTarget = localList.find((a) => a.id === id);
+  if (localTarget) {
+    localTarget.status = 'paused';
+    localTarget.nextCheckAt = null;
+    localTarget.lastError = null;
+    saveLocalAlarmsRaw(localList);
+  }
+  await stopNativeAlarmSound();
+  await syncBackgroundAlarmService(localList);
+
   const res = await safeBackendFetch(`/api/alarms/${id}/acknowledge`, { method: 'POST' });
   if (res.kind === 'ok') return;
   if (res.kind === 'http_error') throw new Error(res.error);
 
   lastDetectedMode = 'standalone';
-  const list = loadLocalAlarms();
-  const alarm = list.find((a) => a.id === id);
-  if (alarm) {
-    alarm.status = 'paused';
-    alarm.nextCheckAt = null;
-    saveLocalAlarms(list);
-  }
 }
 
 export async function apiResendNtfy(alarmId: string, ntfyTopic: string): Promise<void> {

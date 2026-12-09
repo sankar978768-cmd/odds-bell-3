@@ -1,16 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  Bell,
   BellRing,
   Clock,
   KeyRound,
-  Layers,
   Menu,
   Pause,
   Pencil,
   Play,
-  Plus,
   Radio,
   RefreshCw,
   Search,
@@ -21,7 +18,11 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { AlarmModal, type AlarmFormValues } from './components/AlarmModal';
+import {
+  AlarmModal,
+  type AlarmFormValues,
+  type AlarmPrefillValues,
+} from './components/AlarmModal';
 import { EnvSecretsView } from './components/EnvSecretsView';
 import { HistoryView } from './components/HistoryView';
 import { LiveMarketsView, type SelectedMarketPick } from './components/LiveMarketsView';
@@ -30,7 +31,6 @@ import { Sparkline } from './components/Sparkline';
 import { TriggeredBanner } from './components/TriggeredBanner';
 import type {
   AlertLogEntry,
-  MarketSide,
   OddsAlarm,
   ServerStatus,
   UserPreferences,
@@ -42,7 +42,6 @@ import {
   apiCheckAllAlarms,
   apiClearHistory,
   apiCreateAlarm,
-  apiCreateAlarmsBatch,
   apiDeleteAlarm,
   apiDrillHit,
   apiGetAlarms,
@@ -63,6 +62,7 @@ import {
   type NativeBackgroundStatus,
 } from './utils/nativeBackground';
 import {
+  clearDeliveredNotifications,
   ensureAndroidNotificationChannel,
   getNotificationPermissionStatus,
   isNativeApp,
@@ -72,7 +72,6 @@ import {
 } from './utils/notifications';
 import {
   calculateBetOutcome,
-  computeScheduleTimestamps,
   formatCountdown,
   formatDurationRemaining,
   formatInterval,
@@ -82,8 +81,6 @@ import {
   formatScheduleWindow,
   formatStartsIn,
   impliedProbability,
-  toLocalDateInput,
-  toLocalTimeInput,
 } from './utils/format';
 
 type NavTab = 'watchlist' | 'markets' | 'history' | 'settings' | 'env';
@@ -106,6 +103,8 @@ function loadSavedWatchAutoRefreshSec(): number {
   }
 }
 
+const POLL_DEFAULT_MIGRATION_KEY = 'oddsbell_poll_default_5s_v1';
+
 const DEFAULT_PREFERENCES: UserPreferences = {
   ntfyTopic: '',
   soundPreset: 'exchange_bell',
@@ -113,8 +112,8 @@ const DEFAULT_PREFERENCES: UserPreferences = {
   browserNotificationsEnabled: false,
   currency: 'INR',
   defaultStake: 1000,
-  defaultBookmakerUrl: 'https://www.betfair.com/exchange/plus/cricket',
-  defaultPollIntervalSec: 300,
+  defaultBookmakerUrl: 'https://crex.com',
+  defaultPollIntervalSec: 5,
   defaultWatchDurationMin: null,
 };
 
@@ -122,7 +121,23 @@ function loadPreferences(): UserPreferences {
   try {
     const raw = localStorage.getItem(PREFS_STORAGE_KEY);
     if (!raw) return DEFAULT_PREFERENCES;
-    return { ...DEFAULT_PREFERENCES, ...JSON.parse(raw) };
+    const merged: UserPreferences = { ...DEFAULT_PREFERENCES, ...JSON.parse(raw) };
+    let changed = false;
+    if (!localStorage.getItem(POLL_DEFAULT_MIGRATION_KEY)) {
+      localStorage.setItem(POLL_DEFAULT_MIGRATION_KEY, '1');
+      if (merged.defaultPollIntervalSec === 300) {
+        merged.defaultPollIntervalSec = 5;
+        changed = true;
+      }
+    }
+    if (merged.defaultBookmakerUrl.toLowerCase().includes('betfair.com')) {
+      merged.defaultBookmakerUrl = 'https://crex.com';
+      changed = true;
+    }
+    if (changed) {
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(merged));
+    }
+    return merged;
   } catch {
     return DEFAULT_PREFERENCES;
   }
@@ -149,28 +164,14 @@ export default function App() {
   const [status, setStatus] = useState<ServerStatus | null>(null);
   const [loadingInitial, setLoadingInitial] = useState(true);
 
-  // Quick-arm inline form state
-  const [quickMatch, setQuickMatch] = useState('');
-  const [quickTeam, setQuickTeam] = useState('India');
-  const [quickTarget, setQuickTarget] = useState('1.30');
-  const [quickSide, setQuickSide] = useState<MarketSide>('back');
-  const [quickIntervalSec, setQuickIntervalSec] = useState(() =>
-    String(loadPreferences().defaultPollIntervalSec || 60)
-  );
-  const [quickDate, setQuickDate] = useState('');
-  const [quickStartTime, setQuickStartTime] = useState('');
-  const [quickEndTime, setQuickEndTime] = useState('');
-  const [quickSubmitting, setQuickSubmitting] = useState(false);
-
   // Watchlist search & status filter
   const [watchSearch, setWatchSearch] = useState('');
   const [watchFilter, setWatchFilter] = useState<StatusFilter>('all');
 
   // Modal & active actions
   const [modalOpen, setModalOpen] = useState(false);
-  const [modalInitialMode, setModalInitialMode] = useState<'single' | 'batch'>('single');
   const [editingAlarm, setEditingAlarm] = useState<OddsAlarm | null>(null);
-  const [modalPrefill, setModalPrefill] = useState<Partial<AlarmFormValues> | null>(null);
+  const [modalPrefill, setModalPrefill] = useState<AlarmPrefillValues | null>(null);
 
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [checkingAll, setCheckingAll] = useState(false);
@@ -185,6 +186,7 @@ export default function App() {
     ringing: false,
     activeCount: 0,
     ignoringBatteryOptimizations: true,
+    notificationsEnabled: true,
   });
   const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
   const [watchAutoRefreshSec, setWatchAutoRefreshSec] = useState<number>(
@@ -302,9 +304,16 @@ export default function App() {
 
   const refreshNativeBgStatus = useCallback(async () => {
     if (!isNativeApp()) return;
-    const bgStat = await getNativeBackgroundStatus();
+    const [bgStat, perm] = await Promise.all([
+      getNativeBackgroundStatus(),
+      getNotificationPermissionStatus(),
+    ]);
     setNativeBgStatus(bgStat);
-  }, []);
+    setNativeNotifPerm(perm);
+    if (perm === 'granted' && !preferences.browserNotificationsEnabled) {
+      updatePreferences({ browserNotificationsEnabled: true });
+    }
+  }, [preferences.browserNotificationsEnabled, updatePreferences]);
 
   useEffect(() => {
     let active = true;
@@ -364,7 +373,7 @@ export default function App() {
   const fastestActivePollSec = useMemo(() => {
     const active = alarms.filter((a) => a.status === 'watching');
     if (active.length === 0) return null;
-    return Math.min(...active.map((a) => Math.max(1, a.pollIntervalSec || 300)));
+    return Math.min(...active.map((a) => Math.max(1, a.pollIntervalSec || 5)));
   }, [alarms]);
 
   const uiSyncIntervalMs =
@@ -413,6 +422,10 @@ export default function App() {
 
     return () => clearInterval(id);
   }, [watchAutoRefreshSec, alarms, fetchServerSnapshot, updateWatchAutoRefreshSec, showToast]);
+
+  useEffect(() => {
+    void refreshNativeBgStatus();
+  }, [activeTab, refreshNativeBgStatus]);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -471,129 +484,36 @@ export default function App() {
           ? `Scheduled ${values.team} (${formatScheduleWindow(values.scheduleStartAt, values.scheduleEndAt)})`
           : `Watching ${values.team} for ${values.targetOdds.toFixed(2)} odds`
     );
+    if (activeTab === 'markets') {
+      setActiveTab('watchlist');
+    }
   };
 
-  const handleSaveBatchAlarms = async (items: AlarmFormValues[]) => {
+  const handlePickMarketTeam = (pick: SelectedMarketPick, exchangeOnly: boolean) => {
     audioAlarm.unlock();
-    const created = await apiCreateAlarmsBatch(
-      items as unknown as Array<Record<string, unknown>>
-    );
-    await fetchServerSnapshot();
-    const count = created.length || items.length;
-    showToast(`Armed ${count} ${count === 1 ? 'match' : 'matches'} simultaneously`);
-  };
-
-  const handleBatchArmMarketPicks = async (
-    picks: SelectedMarketPick[],
-    exchangeOnly: boolean,
-    timing: {
-      pollIntervalSec: number;
-      watchDurationMin: number | null;
-      scheduleStartAt: number | null;
-      scheduleEndAt: number | null;
-    }
-  ) => {
-    const payload: AlarmFormValues[] = picks.map((p) => {
-      const target = Number(p.targetOdds);
-      return {
-        team: p.team,
-        matchLabel: p.matchLabel,
-        eventId: p.eventId,
-        commenceTime: p.commenceTime,
-        resolvedSportTitle: p.sportTitle,
-        sportKey: p.sportKey,
-        targetOdds: Number.isFinite(target) && target >= 1.01 ? Number(target.toFixed(2)) : 1.3,
-        side: p.side,
-        direction: 'auto',
-        pollIntervalSec: timing.pollIntervalSec,
-        watchDurationMin: timing.watchDurationMin,
-        scheduleStartAt: timing.scheduleStartAt,
-        scheduleEndAt: timing.scheduleEndAt,
-        stake: preferences.defaultStake,
-        ntfyTopic: preferences.ntfyTopic,
-        bookmakerUrl: preferences.defaultBookmakerUrl,
-        exchangeOnly,
-        repeatAlerts: 3,
-      };
-    });
-
-    await handleSaveBatchAlarms(payload);
-    setActiveTab('watchlist');
-  };
-
-  const quickTimedWindow = computeScheduleTimestamps(quickDate, quickStartTime, quickEndTime);
-
-  const applyQuickSchedulePreset = (offsetHours: number, durationHours: number) => {
-    const start = new Date();
-    start.setMinutes(0, 0, 0);
-    start.setHours(start.getHours() + offsetHours);
-    const end = new Date(start.getTime() + durationHours * 60 * 60 * 1000);
-    setQuickDate(toLocalDateInput(start.getTime()));
-    setQuickStartTime(toLocalTimeInput(start.getTime()));
-    setQuickEndTime(toLocalTimeInput(end.getTime()));
-  };
-
-  const handleQuickArm = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const targetNum = Number(quickTarget);
-    const intervalNum = Math.round(Number(quickIntervalSec));
-
-    if (!quickTeam.trim() || !Number.isFinite(targetNum) || targetNum < 1.01) {
-      showToast('Enter a team name and decimal odds above 1.01.', 'err');
-      return;
-    }
-    if (!Number.isFinite(intervalNum) || intervalNum < 1 || intervalNum > 86400) {
-      showToast('Check interval must be between 1 and 86,400 seconds.', 'err');
-      return;
-    }
-
-    const hasAnyQuickSched = Boolean(quickDate || quickStartTime || quickEndTime);
-    let scheduleStartAt: number | null = null;
-    let scheduleEndAt: number | null = null;
-    let watchDurationMin: number | null = null;
-
-    if (hasAnyQuickSched) {
-      if (!quickTimedWindow) {
-        showToast('Set Date, From, and To times for a timed window (or clear all 3).', 'err');
-        return;
-      }
-      if (quickTimedWindow.endAt <= Date.now()) {
-        showToast('Scheduled end time must be in the future.', 'err');
-        return;
-      }
-      scheduleStartAt = quickTimedWindow.startAt;
-      scheduleEndAt = quickTimedWindow.endAt;
-      watchDurationMin = Math.max(
-        1,
-        Math.round((quickTimedWindow.endAt - quickTimedWindow.startAt) / 60000)
-      );
-    }
-
-    setQuickSubmitting(true);
-    try {
-      await handleSaveAlarm({
-        team: quickTeam.trim(),
-        matchLabel: quickMatch.trim() || undefined,
-        sportKey: 'auto_cricket',
-        targetOdds: Number(targetNum.toFixed(2)),
-        side: quickSide,
-        direction: 'auto',
-        pollIntervalSec: intervalNum,
-        watchDurationMin,
-        scheduleStartAt,
-        scheduleEndAt,
-        stake: preferences.defaultStake,
-        ntfyTopic: preferences.ntfyTopic,
-        bookmakerUrl: preferences.defaultBookmakerUrl,
-        exchangeOnly: true,
-        repeatAlerts: 3,
+    if (pick.existingAlarm) {
+      setEditingAlarm(pick.existingAlarm);
+      setModalPrefill({
+        liveBackPrice: pick.backPrice,
+        liveLayPrice: pick.layPrice,
       });
-      setQuickMatch('');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to create alarm', 'err');
-    } finally {
-      setQuickSubmitting(false);
+    } else {
+      setEditingAlarm(null);
+      setModalPrefill({
+        team: pick.team,
+        matchLabel: pick.matchLabel,
+        eventId: pick.eventId,
+        commenceTime: pick.commenceTime,
+        resolvedSportTitle: pick.sportTitle,
+        sportKey: pick.sportKey,
+        side: 'back',
+        targetOdds: 1.3,
+        exchangeOnly,
+        liveBackPrice: pick.backPrice,
+        liveLayPrice: pick.layPrice,
+      });
     }
+    setModalOpen(true);
   };
 
   const handleCheckNow = async (alarmId: string) => {
@@ -660,9 +580,22 @@ export default function App() {
   };
 
   const handleAcknowledge = async (alarmId: string) => {
+    audioAlarm.stopLoop();
+    void stopNativeAlarmSound();
+    void clearDeliveredNotifications();
+    setIsSoundPlaying(false);
+    setNativeBgStatus((prev) => ({ ...prev, ringing: false }));
+    setAlarms((prev) =>
+      prev.map((a) =>
+        a.id === alarmId
+          ? { ...a, status: 'paused', nextCheckAt: null, lastError: null }
+          : a
+      )
+    );
     try {
       await apiAcknowledgeAlarm(alarmId);
       await fetchServerSnapshot();
+      await refreshNativeBgStatus();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to acknowledge alarm', 'err');
     }
@@ -755,14 +688,6 @@ export default function App() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to clear history', 'err');
     }
-  };
-
-  const openNewModal = (mode: 'single' | 'batch') => {
-    audioAlarm.unlock();
-    setEditingAlarm(null);
-    setModalPrefill(null);
-    setModalInitialMode(mode);
-    setModalOpen(true);
   };
 
   const triggeredAlarms = useMemo(
@@ -1050,16 +975,7 @@ export default function App() {
             </button>
           </div>
 
-          <div className="flex items-center shrink-0">
-            <button
-              type="button"
-              onClick={() => openNewModal('batch')}
-              className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
-            >
-              <Plus className="h-4 w-4" />
-              Add Matches
-            </button>
-          </div>
+          <div className="hidden lg:block w-8 shrink-0" />
         </header>
 
         {/* Main Content Area */}
@@ -1075,6 +991,7 @@ export default function App() {
             onSilenceAll={() => {
               audioAlarm.stopLoop();
               void stopNativeAlarmSound();
+              void clearDeliveredNotifications();
               setIsSoundPlaying(false);
               setNativeBgStatus((prev) => ({ ...prev, ringing: false }));
             }}
@@ -1156,7 +1073,7 @@ export default function App() {
                 your free <span className="font-mono">ODDS_API_KEY</span> from{' '}
                 <span className="font-mono">the-odds-api.com</span> in{' '}
                 <span className="font-medium text-white">Env &amp; Secrets</span> for automatic
-                Betfair Exchange polling. Use <span className="font-medium text-white">Run Drill</span>{' '}
+                CREX Exchange polling. Use <span className="font-medium text-white">Run Drill</span>{' '}
                 below to test alerts right now.
               </div>
               <button
@@ -1224,214 +1141,6 @@ export default function App() {
                   </div>
                 </div>
               </div>
-
-              {/* Quick-Arm Bar with Match + Team + Custom Interval + Timed Schedule Window */}
-              <form
-                onSubmit={handleQuickArm}
-                className="rounded-xl border border-slate-800 bg-[#121826] p-4 sm:p-5 space-y-3.5"
-              >
-                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-12 gap-3 items-end">
-                  <div className="xl:col-span-2">
-                    <label htmlFor="quick-match" className="block text-xs font-medium text-slate-300 mb-1.5">
-                      Match (optional)
-                    </label>
-                    <input
-                      id="quick-match"
-                      type="text"
-                      value={quickMatch}
-                      onChange={(e) => setQuickMatch(e.target.value)}
-                      placeholder="India vs Aus"
-                      className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
-                    />
-                  </div>
-
-                  <div className="xl:col-span-3">
-                    <label htmlFor="quick-team" className="block text-xs font-medium text-slate-300 mb-1.5">
-                      Favorite Team
-                    </label>
-                    <input
-                      id="quick-team"
-                      type="text"
-                      value={quickTeam}
-                      onChange={(e) => setQuickTeam(e.target.value)}
-                      placeholder="e.g. India"
-                      className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
-                    />
-                  </div>
-
-                  <div className="xl:col-span-2">
-                    <label htmlFor="quick-target" className="block text-xs font-medium text-slate-300 mb-1.5">
-                      Target Odds
-                    </label>
-                    <input
-                      id="quick-target"
-                      type="number"
-                      step="0.01"
-                      min="1.01"
-                      max="1000"
-                      value={quickTarget}
-                      onChange={(e) => setQuickTarget(e.target.value)}
-                      className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono text-sm font-semibold text-emerald-400 tabular-nums focus:border-emerald-500 focus:outline-none"
-                    />
-                  </div>
-
-                  <div className="xl:col-span-2">
-                    <div className="flex items-center justify-between gap-1 mb-1.5">
-                      <label htmlFor="quick-interval" className="text-xs font-medium text-slate-300">
-                        Check Every (s)
-                      </label>
-                      <div className="flex items-center gap-1 font-mono text-[11px]">
-                        {[1, 5, 30].map((sec) => (
-                          <button
-                            key={sec}
-                            type="button"
-                            onClick={() => setQuickIntervalSec(String(sec))}
-                            className={`px-1 rounded transition-colors ${
-                              Number(quickIntervalSec) === sec
-                                ? 'text-emerald-400 font-semibold'
-                                : 'text-slate-400 hover:text-white'
-                            }`}
-                          >
-                            {sec}s
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    <input
-                      id="quick-interval"
-                      type="number"
-                      min="1"
-                      max="86400"
-                      step="1"
-                      value={quickIntervalSec}
-                      onChange={(e) => setQuickIntervalSec(e.target.value)}
-                      placeholder="1"
-                      className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono text-sm text-white tabular-nums focus:border-emerald-500 focus:outline-none"
-                    />
-                  </div>
-
-                  <div className="xl:col-span-3 flex items-center gap-2">
-                    <div className="grid grid-cols-2 gap-0.5 rounded-lg bg-[#0B0F17] p-1 border border-slate-800 shrink-0 h-[38px] items-center">
-                      <button
-                        type="button"
-                        onClick={() => setQuickSide('back')}
-                        className={`rounded-md px-2 py-1 text-xs font-medium transition-colors ${
-                          quickSide === 'back'
-                            ? 'bg-sky-500/20 text-sky-300'
-                            : 'text-slate-400 hover:text-white'
-                        }`}
-                      >
-                        Back
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setQuickSide('lay')}
-                        className={`rounded-md px-2 py-1 text-xs font-medium transition-colors ${
-                          quickSide === 'lay'
-                            ? 'bg-rose-500/20 text-rose-300'
-                            : 'text-slate-400 hover:text-white'
-                        }`}
-                      >
-                        Lay
-                      </button>
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={quickSubmitting}
-                      className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50 transition-colors whitespace-nowrap h-[38px]"
-                    >
-                      <Bell className="h-4 w-4 shrink-0" />
-                      {quickSubmitting
-                        ? 'Arming...'
-                        : quickTimedWindow && quickTimedWindow.startAt > Date.now()
-                          ? 'Schedule'
-                          : `Arm ${quickTarget || '1.30'}`}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => openNewModal('batch')}
-                      title="Watch multiple matches simultaneously"
-                      className="inline-flex items-center justify-center rounded-lg border border-slate-700 bg-[#0B0F17] px-2.5 py-2 text-slate-200 hover:bg-slate-800 transition-colors shrink-0 h-[38px]"
-                    >
-                      <Layers className="h-4 w-4 text-emerald-400" />
-                    </button>
-                  </div>
-                </div>
-
-                {/* Inline Timed Checking Duration Row (e.g. Dec 1, 2026 7am - 8am) */}
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-800/80">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-medium text-slate-300 whitespace-nowrap">
-                      Timed Window:
-                    </span>
-                    <input
-                      type="date"
-                      value={quickDate}
-                      onChange={(e) => setQuickDate(e.target.value)}
-                      aria-label="Checking date"
-                      className="rounded-lg border border-slate-700 bg-[#0B0F17] px-2.5 py-1.5 font-mono text-xs text-white tabular-nums focus:border-emerald-500 focus:outline-none [color-scheme:dark]"
-                    />
-                    <input
-                      type="time"
-                      value={quickStartTime}
-                      onChange={(e) => setQuickStartTime(e.target.value)}
-                      aria-label="Checking start time"
-                      className="rounded-lg border border-slate-700 bg-[#0B0F17] px-2.5 py-1.5 font-mono text-xs text-white tabular-nums focus:border-emerald-500 focus:outline-none [color-scheme:dark]"
-                    />
-                    <span className="text-xs text-slate-400">to</span>
-                    <input
-                      type="time"
-                      value={quickEndTime}
-                      onChange={(e) => setQuickEndTime(e.target.value)}
-                      aria-label="Checking end time"
-                      className="rounded-lg border border-slate-700 bg-[#0B0F17] px-2.5 py-1.5 font-mono text-xs text-white tabular-nums focus:border-emerald-500 focus:outline-none [color-scheme:dark]"
-                    />
-
-                    <button
-                      type="button"
-                      onClick={() => applyQuickSchedulePreset(1, 1)}
-                      className="rounded-md border border-slate-800 bg-[#0B0F17] px-2 py-1 font-mono text-xs text-slate-300 hover:border-slate-700 hover:text-white transition-colors whitespace-nowrap"
-                    >
-                      Next hr (1h)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => applyQuickSchedulePreset(0, 2)}
-                      className="rounded-md border border-slate-800 bg-[#0B0F17] px-2 py-1 font-mono text-xs text-slate-300 hover:border-slate-700 hover:text-white transition-colors whitespace-nowrap"
-                    >
-                      Now + 2h
-                    </button>
-
-                    {(quickDate || quickStartTime || quickEndTime) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setQuickDate('');
-                          setQuickStartTime('');
-                          setQuickEndTime('');
-                        }}
-                        className="text-xs text-slate-400 hover:text-white underline underline-offset-2 whitespace-nowrap"
-                      >
-                        Clear
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="font-mono text-xs tabular-nums">
-                    {quickTimedWindow ? (
-                      <span className="text-emerald-300">
-                        {formatScheduleWindow(quickTimedWindow.startAt, quickTimedWindow.endAt)}
-                      </span>
-                    ) : (
-                      <span className="text-slate-500 font-sans">
-                        Leave blank for unlimited checking
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </form>
 
               {/* Watchlist Filter & Bulk Action Toolbar */}
               {alarms.length > 0 && (
@@ -1587,23 +1296,13 @@ export default function App() {
                   <Activity className="mx-auto h-8 w-8 text-slate-500" />
                   <h2 className="mt-3 text-lg font-semibold text-white">No Odds Alarms Armed Yet</h2>
                   <p className="mt-1.5 text-sm text-slate-400 max-w-md mx-auto">
-                    Watch multiple matches and different favorite teams simultaneously at{' '}
-                    <span className="font-mono text-emerald-400">1.30</span> odds. Use the quick bar
-                    above or click Multi-Match to arm several fixtures at once.
+                    Tap any team inside Live Markets to configure target odds and arm live exchange alerts.
                   </p>
                   <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
                     <button
                       type="button"
-                      onClick={() => openNewModal('batch')}
-                      className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400 transition-colors whitespace-nowrap"
-                    >
-                      <Layers className="h-4 w-4" />
-                      Add Multiple Matches
-                    </button>
-                    <button
-                      type="button"
                       onClick={() => setActiveTab('markets')}
-                      className="inline-flex items-center gap-2 rounded-lg border border-slate-700 px-4 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap"
+                      className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400 transition-colors whitespace-nowrap"
                     >
                       <Radio className="h-4 w-4" />
                       Browse Live Markets
@@ -1857,7 +1556,6 @@ export default function App() {
                               onClick={() => {
                                 setEditingAlarm(alarm);
                                 setModalPrefill(null);
-                                setModalInitialMode('single');
                                 setModalOpen(true);
                               }}
                               aria-label={`Edit ${alarm.team} alarm`}
@@ -1890,10 +1588,7 @@ export default function App() {
             <LiveMarketsView
               oddsApiConfigured={Boolean(status?.oddsApiConfigured)}
               existingAlarms={alarms}
-              defaultPollIntervalSec={preferences.defaultPollIntervalSec}
-              defaultWatchDurationMin={preferences.defaultWatchDurationMin}
-              onBatchArmPicks={handleBatchArmMarketPicks}
-              onOpenManualBatch={() => openNewModal('batch')}
+              onPickTeam={handlePickMarketTeam}
               onOpenEnvSecrets={() => setActiveTab('env')}
             />
           )}
@@ -1905,8 +1600,13 @@ export default function App() {
           {activeTab === 'settings' && (
             <PhoneAudioView
               preferences={preferences}
-              primaryAlarm={alarms[0] || null}
               onUpdatePreferences={updatePreferences}
+              onPermissionChange={(perm) => {
+                setNativeNotifPerm(perm);
+                if (perm === 'granted' && !preferences.browserNotificationsEnabled) {
+                  updatePreferences({ browserNotificationsEnabled: true });
+                }
+              }}
             />
           )}
 
@@ -1922,10 +1622,9 @@ export default function App() {
         </main>
       </div>
 
-      {/* Create / Edit / Batch Alarm Modal */}
+      {/* Edit Alarm Modal */}
       <AlarmModal
         open={modalOpen}
-        initialMode={modalInitialMode}
         editingAlarm={editingAlarm}
         prefill={modalPrefill}
         preferences={preferences}
@@ -1935,7 +1634,6 @@ export default function App() {
           setModalPrefill(null);
         }}
         onSave={handleSaveAlarm}
-        onSaveBatch={handleSaveBatchAlarms}
       />
 
       {/* Ephemeral Toast */}

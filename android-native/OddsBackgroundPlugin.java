@@ -7,6 +7,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
 import android.provider.Settings;
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -24,6 +26,23 @@ public class OddsBackgroundPlugin extends Plugin {
         PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
         if (pm == null) return true;
         return pm.isIgnoringBatteryOptimizations(context.getPackageName());
+    }
+
+    private boolean areNotificationsEnabled(Context context) {
+        try {
+            if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+                return false;
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                return ContextCompat.checkSelfPermission(
+                    context,
+                    "android.permission.POST_NOTIFICATIONS"
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            }
+            return true;
+        } catch (Exception e) {
+            return true;
+        }
     }
 
     @PluginMethod
@@ -76,6 +95,7 @@ public class OddsBackgroundPlugin extends Plugin {
         ret.put("ringing", OddsAlarmService.isAlarmRinging);
         ret.put("activeCount", activeCount);
         ret.put("ignoringBatteryOptimizations", isIgnoringBatteryOptimizations(context));
+        ret.put("notificationsEnabled", areNotificationsEnabled(context));
         call.resolve(ret);
     }
 
@@ -112,6 +132,15 @@ public class OddsBackgroundPlugin extends Plugin {
     public void stopAlarmSound(PluginCall call) {
         Context context = getContext();
         OddsAlarmService.silenceAlarmNow(context);
+        if (OddsAlarmService.isServiceRunning && !OddsAlarmService.hasActiveAlarms(context)) {
+            Intent stopIntent = new Intent(context, OddsAlarmService.class);
+            stopIntent.setAction(OddsAlarmService.ACTION_STOP_ALARM);
+            try {
+                context.startService(stopIntent);
+            } catch (Exception ignored) {
+                // Ignore if service cannot be started in current background state
+            }
+        }
 
         JSObject ret = new JSObject();
         ret.put("ringing", OddsAlarmService.isAlarmRinging);
@@ -126,6 +155,7 @@ public class OddsBackgroundPlugin extends Plugin {
         ret.put("ringing", OddsAlarmService.isAlarmRinging);
         ret.put("activeCount", OddsAlarmService.countActiveAlarms(context));
         ret.put("ignoringBatteryOptimizations", isIgnoringBatteryOptimizations(context));
+        ret.put("notificationsEnabled", areNotificationsEnabled(context));
         call.resolve(ret);
     }
 

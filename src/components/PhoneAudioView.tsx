@@ -1,9 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, Check, Copy, Download, Play, Send, Smartphone, Volume2 } from 'lucide-react';
-import type { OddsAlarm, SoundPreset, UserPreferences } from '../types';
+import { Bell, Play, Send, Smartphone, Volume2 } from 'lucide-react';
+import type { SoundPreset, UserPreferences } from '../types';
 import { apiTestNtfy } from '../utils/apiClient';
 import { audioAlarm } from '../utils/audioAlarm';
-import { buildCliCommand } from '../utils/format';
 import {
   getNativeBackgroundStatus,
   openNativeAppSettings,
@@ -20,8 +19,8 @@ import {
 
 interface PhoneAudioViewProps {
   preferences: UserPreferences;
-  primaryAlarm: OddsAlarm | null;
   onUpdatePreferences: (patch: Partial<UserPreferences>) => void;
+  onPermissionChange?: (perm: NotificationPermissionState) => void;
 }
 
 const SOUND_OPTIONS: Array<{ id: SoundPreset; name: string; desc: string }> = [
@@ -44,12 +43,11 @@ const SOUND_OPTIONS: Array<{ id: SoundPreset; name: string; desc: string }> = [
 
 export const PhoneAudioView: React.FC<PhoneAudioViewProps> = ({
   preferences,
-  primaryAlarm,
   onUpdatePreferences,
+  onPermissionChange,
 }) => {
   const [testingPush, setTestingPush] = useState(false);
   const [pushFeedback, setPushFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-  const [copiedCmd, setCopiedCmd] = useState(false);
   const [notifPermission, setNotifPermission] = useState<NotificationPermissionState>('default');
   const [notifFeedback, setNotifFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [bgStatus, setBgStatus] = useState<NativeBackgroundStatus>({
@@ -58,23 +56,36 @@ export const PhoneAudioView: React.FC<PhoneAudioViewProps> = ({
     ringing: false,
     activeCount: 0,
     ignoringBatteryOptimizations: true,
+    notificationsEnabled: true,
   });
   const nativeApp = isNativeApp();
 
   useEffect(() => {
     let active = true;
-    void getNotificationPermissionStatus().then((perm) => {
-      if (active) setNotifPermission(perm);
-    });
-    if (nativeApp) {
-      void getNativeBackgroundStatus().then((st) => {
-        if (active) setBgStatus(st);
+    const syncPermAndBg = () => {
+      void getNotificationPermissionStatus().then((perm) => {
+        if (!active) return;
+        setNotifPermission(perm);
+        onPermissionChange?.(perm);
       });
-    }
+      if (nativeApp) {
+        void getNativeBackgroundStatus().then((st) => {
+          if (active) setBgStatus(st);
+        });
+      }
+    };
+    syncPermAndBg();
+    const onResume = () => {
+      if (document.visibilityState === 'visible') syncPermAndBg();
+    };
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('focus', syncPermAndBg);
     return () => {
       active = false;
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('focus', syncPermAndBg);
     };
-  }, [nativeApp]);
+  }, [nativeApp, onPermissionChange]);
 
   const handleTestPhonePush = async () => {
     const topic = preferences.ntfyTopic.trim();
@@ -108,6 +119,7 @@ export const PhoneAudioView: React.FC<PhoneAudioViewProps> = ({
     setNotifFeedback(null);
     const perm = await requestNotificationPermission();
     setNotifPermission(perm);
+    onPermissionChange?.(perm);
     if (perm === 'granted') {
       onUpdatePreferences({ browserNotificationsEnabled: true });
       await sendSystemNotification({
@@ -142,22 +154,10 @@ export const PhoneAudioView: React.FC<PhoneAudioViewProps> = ({
     );
   };
 
-  const cliCommand = buildCliCommand(primaryAlarm, preferences.ntfyTopic);
-
-  const handleCopyCommand = async () => {
-    try {
-      await navigator.clipboard.writeText(cliCommand);
-      setCopiedCmd(true);
-      setTimeout(() => setCopiedCmd(false), 2000);
-    } catch {
-      // Clipboard unavailable in restricted context
-    }
-  };
-
   return (
     <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-      {/* Left column: Phone Push & Audio */}
-      <div className="xl:col-span-7 space-y-6">
+      {/* Left column: Phone Push */}
+      <div className="xl:col-span-6 space-y-6">
         {/* ntfy.sh Phone Push */}
         <section className="rounded-xl border border-slate-800 bg-[#121826] p-6">
           <div className="flex items-start justify-between gap-4 pb-4 border-b border-slate-800">
@@ -219,6 +219,10 @@ export const PhoneAudioView: React.FC<PhoneAudioViewProps> = ({
             )}
           </div>
         </section>
+      </div>
+
+      {/* Right column: Browser Siren & Alerts */}
+      <div className="xl:col-span-6 space-y-6">
 
         {/* Browser Siren & Desktop Alerts */}
         <section className="rounded-xl border border-slate-800 bg-[#121826] p-6">
@@ -392,161 +396,6 @@ export const PhoneAudioView: React.FC<PhoneAudioViewProps> = ({
                 </p>
               </div>
             )}
-          </div>
-        </section>
-      </div>
-
-      {/* Right column: Betting Defaults & Standalone Python Companion */}
-      <div className="xl:col-span-5 space-y-6">
-        <section className="rounded-xl border border-slate-800 bg-[#121826] p-6">
-          <h2 className="text-lg font-semibold text-white pb-4 border-b border-slate-800">
-            Instant Bet Defaults
-          </h2>
-
-          <div className="mt-5 space-y-4">
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label htmlFor="pref-currency" className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Currency
-                </label>
-                <select
-                  id="pref-currency"
-                  value={preferences.currency}
-                  onChange={(e) =>
-                    onUpdatePreferences({
-                      currency: e.target.value as UserPreferences['currency'],
-                    })
-                  }
-                  className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm text-white focus:border-emerald-500 focus:outline-none"
-                >
-                  <option value="INR">INR (₹)</option>
-                  <option value="USD">USD ($)</option>
-                  <option value="GBP">GBP (£)</option>
-                  <option value="EUR">EUR (€)</option>
-                  <option value="AUD">AUD (A$)</option>
-                </select>
-              </div>
-              <div>
-                <label htmlFor="pref-stake" className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Default Stake
-                </label>
-                <input
-                  id="pref-stake"
-                  type="number"
-                  min="0"
-                  step="50"
-                  value={preferences.defaultStake}
-                  onChange={(e) =>
-                    onUpdatePreferences({
-                      defaultStake: Math.max(0, Number(e.target.value) || 0),
-                    })
-                  }
-                  className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono text-sm text-white tabular-nums focus:border-emerald-500 focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label htmlFor="pref-interval" className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Default Check Interval (sec)
-                </label>
-                <input
-                  id="pref-interval"
-                  type="number"
-                  min="1"
-                  max="86400"
-                  step="1"
-                  value={preferences.defaultPollIntervalSec}
-                  onChange={(e) => {
-                    const num = Math.round(Number(e.target.value) || 1);
-                    onUpdatePreferences({
-                      defaultPollIntervalSec: Math.min(86400, Math.max(1, num)),
-                    });
-                  }}
-                  className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono text-sm text-white tabular-nums focus:border-emerald-500 focus:outline-none"
-                />
-                <p className="mt-1 text-[11px] text-slate-400">Any interval from 1s to 24h.</p>
-              </div>
-
-              <div>
-                <label htmlFor="pref-duration" className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Default Duration (min)
-                </label>
-                <input
-                  id="pref-duration"
-                  type="number"
-                  min="0"
-                  max="1440"
-                  step="15"
-                  value={preferences.defaultWatchDurationMin ?? 0}
-                  onChange={(e) => {
-                    const num = Math.round(Number(e.target.value) || 0);
-                    onUpdatePreferences({
-                      defaultWatchDurationMin: num <= 0 ? null : Math.min(1440, num),
-                    });
-                  }}
-                  className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono text-sm text-white tabular-nums focus:border-emerald-500 focus:outline-none"
-                />
-                <p className="mt-1 text-[11px] text-slate-400">0 = Unlimited until hit.</p>
-              </div>
-            </div>
-
-            <div>
-              <label htmlFor="pref-url" className="block text-xs font-medium text-slate-300 mb-1.5">
-                Default Quick-Bet Exchange URL (https://)
-              </label>
-              <input
-                id="pref-url"
-                type="url"
-                value={preferences.defaultBookmakerUrl}
-                onChange={(e) => onUpdatePreferences({ defaultBookmakerUrl: e.target.value })}
-                placeholder="https://www.betfair.com/exchange/plus/cricket"
-                className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
-              />
-              <p className="mt-1.5 text-xs text-slate-400">
-                Opens in one click from the Triggered Alarm Banner and inside ntfy phone alerts.
-              </p>
-            </div>
-          </div>
-        </section>
-
-        {/* Companion Python Script */}
-        <section className="rounded-xl border border-slate-800 bg-[#121826] p-6">
-          <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-800">
-            <div>
-              <h2 className="text-lg font-semibold text-white">24/7 Termux / Server Script</h2>
-              <p className="mt-1 text-xs text-slate-400">
-                Run your zero-dependency Python alarm script on Android Termux or a cloud server to
-                watch odds even when this browser tab is closed.
-              </p>
-            </div>
-          </div>
-
-          <div className="mt-4 space-y-3">
-            <div className="rounded-lg border border-slate-800 bg-[#0B0F17] p-3.5 font-mono text-xs text-emerald-300 overflow-x-auto leading-relaxed">
-              {cliCommand}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => void handleCopyCommand()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0B0F17] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap"
-              >
-                {copiedCmd ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                {copiedCmd ? 'Command Copied' : 'Copy Run Command'}
-              </button>
-
-              <a
-                href="/assets/aistudio/odds_alarm_23193f46.py"
-                download="odds_alarm.py"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition-colors whitespace-nowrap"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Download odds_alarm.py
-              </a>
-            </div>
           </div>
         </section>
       </div>

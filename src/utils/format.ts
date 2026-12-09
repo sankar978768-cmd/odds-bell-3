@@ -223,7 +223,7 @@ export function buildCliCommand(alarm: OddsAlarm | null, defaultTopic: string): 
   const team = alarm?.team || 'India';
   const target = (alarm?.targetOdds ?? 1.3).toFixed(2);
   const side = alarm?.side || 'back';
-  const every = alarm?.pollIntervalSec ?? 300;
+  const every = alarm?.pollIntervalSec ?? 5;
   const topic = alarm?.ntfyTopic || defaultTopic || 'my-secret-topic-123';
   const sportFlag =
     alarm?.sportKey && alarm.sportKey !== 'auto_cricket' ? ` --sport ${alarm.sportKey}` : '';

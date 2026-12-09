@@ -94,6 +94,8 @@ export interface LiveEventSummary {
   homeTeam: string;
   awayTeam: string;
   commenceTime: string;
+  is_live?: boolean;
+  has_active_odds?: boolean;
   outcomes: LiveEventOutcome[];
 }
 

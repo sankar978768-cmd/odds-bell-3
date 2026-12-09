@@ -68,11 +68,12 @@ public class OddsAlarmService extends Service {
     private static final int ALARM_NOTIF_BASE_ID = 7100;
 
     private static final String ODDS_API_BASE = "https://raspy-mud-6530.cineandseries360.workers.dev";
-    private static final String BETFAIR_EXCHANGES = "betfair_ex_uk,betfair_ex_eu,betfair_ex_au";
+    private static final String CREX_EXCHANGE_BOOKMAKERS = "betfair_ex_uk,betfair_ex_eu,betfair_ex_au";
     private static final String NTFY_BASE = "https://ntfy.sh";
     private static final long CACHE_TTL_MS = 800L;
 
     private static MediaPlayer activeMediaPlayer = null;
+    private static Vibrator activeVibrator = null;
     private static final Object AUDIO_LOCK = new Object();
 
     private ScheduledExecutorService scheduler;
@@ -139,6 +140,12 @@ public class OddsAlarmService extends Service {
                 } catch (Exception ignored) {}
                 activeMediaPlayer = null;
             }
+            if (activeVibrator != null) {
+                try {
+                    activeVibrator.cancel();
+                } catch (Exception ignored) {}
+                activeVibrator = null;
+            }
             isAlarmRinging = false;
         }
 
@@ -146,15 +153,70 @@ public class OddsAlarmService extends Service {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 VibratorManager vm = (VibratorManager) context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
                 if (vm != null) {
+                    vm.cancel();
                     vm.getDefaultVibrator().cancel();
                 }
-            } else {
-                Vibrator v = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
-                if (v != null) {
-                    v.cancel();
+            }
+            Vibrator v = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
+            if (v != null) {
+                v.cancel();
+            }
+        } catch (Exception ignored) {}
+
+        try {
+            NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                for (int i = 0; i < 20; i++) {
+                    nm.cancel(ALARM_NOTIF_BASE_ID + i);
                 }
             }
         } catch (Exception ignored) {}
+    }
+
+    public static void pauseTriggeredAlarmsInPrefs(Context context) {
+        synchronized (STATE_LOCK) {
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            String raw = prefs.getString(KEY_ALARMS_JSON, "[]");
+            try {
+                JSONArray arr = new JSONArray(raw);
+                boolean modified = false;
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject obj = arr.optJSONObject(i);
+                    if (obj == null) continue;
+                    if ("triggered".equals(obj.optString("status", ""))) {
+                        obj.put("status", "paused");
+                        obj.put("nextCheckAt", JSONObject.NULL);
+                        modified = true;
+                    }
+                }
+                if (modified) {
+                    prefs
+                        .edit()
+                        .putString(KEY_ALARMS_JSON, arr.toString())
+                        .putLong(KEY_LAST_BG_UPDATE_TS, System.currentTimeMillis())
+                        .apply();
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private boolean isAlarmPausedInPrefs(String alarmId) {
+        if (alarmId == null || alarmId.isEmpty()) return false;
+        synchronized (STATE_LOCK) {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            String raw = prefs.getString(KEY_ALARMS_JSON, "[]");
+            try {
+                JSONArray arr = new JSONArray(raw);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject obj = arr.optJSONObject(i);
+                    if (obj != null && alarmId.equals(obj.optString("id", ""))) {
+                        String st = obj.optString("status", "");
+                        return "paused".equals(st) || "expired".equals(st);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return false;
     }
 
     @Override
@@ -174,19 +236,15 @@ public class OddsAlarmService extends Service {
 
         if (ACTION_STOP_ALARM.equals(action)) {
             silenceAlarmNow(this);
-            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            if (nm != null) {
-                for (int i = 0; i < 20; i++) {
-                    nm.cancel(ALARM_NOTIF_BASE_ID + i);
-                }
-            }
+            pauseTriggeredAlarmsInPrefs(this);
             if (!hasActiveAlarms(this)) {
                 stopForeground(true);
                 stopSelf();
                 return START_NOT_STICKY;
             }
         } else if (ACTION_STOP_SERVICE.equals(action)) {
-            if (!isAlarmRinging) {
+            silenceAlarmNow(this);
+            if (!hasActiveAlarms(this)) {
                 stopForeground(true);
                 stopSelf();
                 return START_NOT_STICKY;
@@ -585,7 +643,7 @@ public class OddsAlarmService extends Service {
         List<JSONObject> newHistoryEntries
     ) {
         long now = System.currentTimeMillis();
-        int pollIntervalSec = Math.max(1, alarm.optInt("pollIntervalSec", 300));
+        int pollIntervalSec = Math.max(1, alarm.optInt("pollIntervalSec", 5));
         try {
             alarm.put("lastCheckedAt", now);
             alarm.put("nextCheckAt", now + pollIntervalSec * 1000L);
@@ -698,6 +756,12 @@ public class OddsAlarmService extends Service {
                 : best.price >= targetOdds;
 
             if (isHit && "watching".equals(alarm.optString("status", ""))) {
+                String alarmId = alarm.optString("id", "");
+                if (isAlarmPausedInPrefs(alarmId)) {
+                    alarm.put("status", "paused");
+                    alarm.put("nextCheckAt", JSONObject.NULL);
+                    return true;
+                }
                 alarm.put("status", "triggered");
                 alarm.put("triggeredAt", now);
                 alarm.put("triggeredPrice", best.price);
@@ -710,7 +774,7 @@ public class OddsAlarmService extends Service {
                     + " — target " + targetStr + " hit on " + best.bookmaker + ".";
 
                 newHistoryEntries.add(makeHistoryEntry(
-                    alarm.optString("id", ""),
+                    alarmId,
                     team,
                     "triggered",
                     msg,
@@ -832,19 +896,24 @@ public class OddsAlarmService extends Service {
 
         try {
             long[] pattern = new long[] { 0, 500, 300, 500, 300, 800 };
+            Vibrator targetVibrator = null;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 VibratorManager vm = (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
                 if (vm != null) {
-                    vm.getDefaultVibrator().vibrate(VibrationEffect.createWaveform(pattern, 0));
+                    targetVibrator = vm.getDefaultVibrator();
                 }
-            } else {
-                Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
-                if (v != null && v.hasVibrator()) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        v.vibrate(VibrationEffect.createWaveform(pattern, 0));
-                    } else {
-                        v.vibrate(pattern, 0);
-                    }
+            }
+            if (targetVibrator == null) {
+                targetVibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            }
+            if (targetVibrator != null && targetVibrator.hasVibrator()) {
+                synchronized (AUDIO_LOCK) {
+                    activeVibrator = targetVibrator;
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    targetVibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                } else {
+                    targetVibrator.vibrate(pattern, 0);
                 }
             }
         } catch (Exception ignored) {}
@@ -870,7 +939,7 @@ public class OddsAlarmService extends Service {
         sb.append("&markets=").append(encode(markets));
         sb.append("&oddsFormat=decimal");
         if (exchangeOnly) {
-            sb.append("&bookmakers=").append(encode(BETFAIR_EXCHANGES));
+            sb.append("&bookmakers=").append(encode(CREX_EXCHANGE_BOOKMAKERS));
         } else {
             sb.append("&regions=uk,eu,au");
         }

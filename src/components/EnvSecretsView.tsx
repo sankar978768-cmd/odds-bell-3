@@ -281,7 +281,7 @@ export const EnvSecretsView: React.FC<EnvSecretsViewProps> = ({
               <p className="mt-1 text-sm text-slate-400">
                 Enter your free key from{' '}
                 <span className="font-mono text-slate-200">the-odds-api.com</span> to poll live
-                Betfair Exchange and bookmaker odds. Saved permanently on your device until you
+                CREX Exchange and bookmaker odds. Saved permanently on your device until you
                 manually clear it.
               </p>
             </div>

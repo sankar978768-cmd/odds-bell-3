@@ -18,7 +18,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const ODDS_API_BASE = 'https://raspy-mud-6530.cineandseries360.workers.dev';
-const BETFAIR_EXCHANGES = 'betfair_ex_uk,betfair_ex_eu,betfair_ex_au';
+const CREX_EXCHANGE_BOOKMAKERS = 'betfair_ex_uk,betfair_ex_eu,betfair_ex_au';
 const NTFY_BASE = 'https://ntfy.sh';
 
 const SPORT_KEY_REGEX = /^[a-z0-9_]{2,64}$/;
@@ -198,6 +198,8 @@ interface OddsApiEvent {
   commence_time: string;
   home_team: string;
   away_team: string;
+  is_live?: boolean;
+  has_active_odds?: boolean;
   bookmakers?: Array<{
     key: string;
     title: string;
@@ -381,7 +383,7 @@ async function fetchOddsForSport(
   };
 
   if (exchangeOnly) {
-    params.bookmakers = BETFAIR_EXCHANGES;
+    params.bookmakers = CREX_EXCHANGE_BOOKMAKERS;
   } else {
     params.regions = 'uk,eu,au';
   }
@@ -484,6 +486,10 @@ function summarizeLiveEvents(events: OddsApiEvent[]): LiveEventSummary[] {
         homeTeam: ev.home_team,
         awayTeam: ev.away_team,
         commenceTime: ev.commence_time,
+        ...(typeof ev.is_live === 'boolean' ? { is_live: ev.is_live } : {}),
+        ...(typeof ev.has_active_odds === 'boolean'
+          ? { has_active_odds: ev.has_active_odds }
+          : {}),
         outcomes: Array.from(teamMap.values()),
       };
     });
@@ -784,7 +790,7 @@ function buildAlarmFromPayload(
   const direction: TriggerDirection =
     body.direction === 'down' || body.direction === 'up' ? body.direction : 'auto';
   const targetOdds = Number(clampNumber(body.targetOdds, 1.01, 1000, 1.3).toFixed(2));
-  const pollIntervalSec = Math.round(clampNumber(body.pollIntervalSec, 1, 86400, 300));
+  const pollIntervalSec = Math.round(clampNumber(body.pollIntervalSec, 1, 86400, 5));
   const stake = Number(clampNumber(body.stake, 0, 1000000, 1000).toFixed(2));
   const repeatAlerts = Math.round(clampNumber(body.repeatAlerts, 1, 3, 3));
   const sportKey = validateSportKey(body.sportKey);

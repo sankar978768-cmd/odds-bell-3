@@ -6,6 +6,7 @@ export interface NativeBackgroundStatus {
   ringing: boolean;
   activeCount: number;
   ignoringBatteryOptimizations: boolean;
+  notificationsEnabled: boolean;
 }
 
 interface OddsBackgroundCapacitorPlugin {
@@ -19,6 +20,7 @@ interface OddsBackgroundCapacitorPlugin {
     ringing: boolean;
     activeCount: number;
     ignoringBatteryOptimizations: boolean;
+    notificationsEnabled?: boolean;
   }>;
   getSyncedState: () => Promise<{
     alarmsJson: string;
@@ -33,6 +35,7 @@ interface OddsBackgroundCapacitorPlugin {
     ringing: boolean;
     activeCount: number;
     ignoringBatteryOptimizations: boolean;
+    notificationsEnabled?: boolean;
   }>;
   requestIgnoreBatteryOptimizations: () => Promise<{
     ignoringBatteryOptimizations: boolean;
@@ -81,6 +84,7 @@ export async function syncNativeBackgroundState(params: {
       ringing: Boolean(res?.ringing),
       activeCount: Number(res?.activeCount || 0),
       ignoringBatteryOptimizations: Boolean(res?.ignoringBatteryOptimizations),
+      notificationsEnabled: res?.notificationsEnabled !== false,
     };
   } catch {
     return null;
@@ -153,6 +157,7 @@ export async function getNativeBackgroundStatus(): Promise<NativeBackgroundStatu
       ringing: false,
       activeCount: 0,
       ignoringBatteryOptimizations: true,
+      notificationsEnabled: true,
     };
   }
   try {
@@ -163,6 +168,7 @@ export async function getNativeBackgroundStatus(): Promise<NativeBackgroundStatu
       ringing: Boolean(res?.ringing),
       activeCount: Number(res?.activeCount || 0),
       ignoringBatteryOptimizations: Boolean(res?.ignoringBatteryOptimizations),
+      notificationsEnabled: res?.notificationsEnabled !== false,
     };
   } catch {
     return {
@@ -171,6 +177,7 @@ export async function getNativeBackgroundStatus(): Promise<NativeBackgroundStatu
       ringing: false,
       activeCount: 0,
       ignoringBatteryOptimizations: false,
+      notificationsEnabled: false,
     };
   }
 }

@@ -23,6 +23,11 @@ interface CapacitorLocalNotificationsPlugin {
       autoCancel?: boolean;
     }>;
   }) => Promise<unknown>;
+  getDeliveredNotifications?: () => Promise<{ notifications: Array<{ id: number }> }>;
+  removeDeliveredNotifications?: (options: {
+    notifications: Array<{ id: number }>;
+  }) => Promise<void>;
+  removeAllDeliveredNotifications?: () => Promise<void>;
 }
 
 interface CapacitorGlobal {
@@ -88,7 +93,14 @@ export async function getNotificationPermissionStatus(): Promise<NotificationPer
   const plugin = getNativeLocalNotifications();
   if (plugin) {
     try {
-      const res = await plugin.checkPermissions();
+      const { getNativeBackgroundStatus } = await import('./nativeBackground');
+      const [res, bg] = await Promise.all([
+        plugin.checkPermissions(),
+        getNativeBackgroundStatus(),
+      ]);
+      if (bg.available) {
+        return bg.notificationsEnabled ? 'granted' : res?.display === 'denied' ? 'denied' : 'default';
+      }
       return mapCapacitorPermission(res?.display);
     } catch {
       return 'default';
@@ -100,6 +112,23 @@ export async function getNotificationPermissionStatus(): Promise<NotificationPer
   }
 
   return 'unsupported';
+}
+
+export async function clearDeliveredNotifications(): Promise<void> {
+  const plugin = getNativeLocalNotifications();
+  if (!plugin) return;
+  try {
+    if (plugin.removeAllDeliveredNotifications) {
+      await plugin.removeAllDeliveredNotifications();
+    } else if (plugin.getDeliveredNotifications && plugin.removeDeliveredNotifications) {
+      const delivered = await plugin.getDeliveredNotifications();
+      if (delivered?.notifications?.length) {
+        await plugin.removeDeliveredNotifications({ notifications: delivered.notifications });
+      }
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
 }
 
 export async function requestNotificationPermission(): Promise<NotificationPermissionState> {
